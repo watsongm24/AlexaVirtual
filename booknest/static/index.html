@@ -11,6 +11,8 @@
   <aside class="sidebar">
     <div class="brand">🪺 BookNest <button class="ghost small" id="menuToggle" aria-label="Menu">☰</button></div>
     <button class="ghost small search-btn" id="openSearch">🔍 Search <kbd>Ctrl K</kbd></button>
+    <!-- Shown while a time-tracking timer runs, on every page -->
+    <button class="small timer-chip hidden" id="timerChip" title="Timer running: open Time tracking">⏱ <span id="timerChipClock">0:00:00</span></button>
     <label class="small muted" for="company">Company</label>
     <select id="company"></select>
     <button class="ghost small" id="newCompany">+ New company</button>
@@ -20,6 +22,7 @@
       <a data-view="review">Review queue <span id="reviewBadge" class="badge"></span></a>
       <a data-view="estimates">Estimates</a>
       <a data-view="invoices">Invoices &amp; customers</a>
+      <a data-view="time">Time tracking</a>
       <a data-view="products">Products &amp; services</a>
       <a data-view="bills">Bills &amp; vendors</a>
       <a data-view="recurring">Recurring</a>
@@ -28,6 +31,7 @@
       <a data-view="accounts">Chart of accounts</a>
       <a data-view="budgets">Budgets</a>
       <a data-view="forecast">Cash forecast</a>
+      <a data-view="profit">Why profit changed</a>
       <a data-view="reports">Reports</a>
       <a data-view="ask">Ask your books ✨</a>
       <a data-view="settings">Settings &amp; audit log</a>

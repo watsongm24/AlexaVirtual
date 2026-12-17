@@ -89,27 +89,60 @@ const statusPill = (doc) => doc.status === "void" ? `<span class="pill muted-pil
   : `<span class="pill warn">Open</span>`;
 
 // ------------------------------------------------------------- tiny Markdown
-// Enough Markdown for AI answers: headings, bold, bullets, paragraphs.
+// Enough Markdown for AI answers: headings, bold/italic, `code`, bullet and
+// numbered lists, tables and code blocks.
+// SAFETY: the text is escaped FIRST (esc), so any HTML Claude or a user
+// writes shows up as plain text. Only the tags added below are real HTML.
+function inline(s) {   // s is already escaped
+  return s.replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[\s(])[*_]([^*_\s][^*_]*?)[*_](?=[\s.,;:!?)]|$)/g, "$1<em>$2</em>");
+}
+const looksLikeNumber = (c) => /^[-−+]?\$?[\d,]+(\.\d+)?%?$/.test(c.replace(/<\/?strong>/g, "").trim());
 function markdown(text) {
   const lines = esc(text).split("\n");
-  let html = "", inList = false;
-  for (const line of lines) {
-    const bullet = line.match(/^\s*[-*] (.*)/);
-    if (bullet && !inList) { html += "<ul>"; inList = true; }
-    if (!bullet && inList) { html += "</ul>"; inList = false; }
-    if (bullet) html += `<li>${bullet[1]}</li>`;
-    else if (/^#{1,3} /.test(line)) html += `<h3>${line.replace(/^#+ /, "")}</h3>`;
-    else if (line.trim()) html += `<p>${line}</p>`;
+  let html = "", list = null, i = 0;
+  const closeList = () => { if (list) { html += `</${list}>`; list = null; } };
+  const isRow = (l) => /^\s*\|.*\|\s*$/.test(l || "");
+  const cells = (l) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
+  while (i < lines.length) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {                       // ``` code block ```
+      closeList();
+      const code = [];
+      for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) code.push(lines[i]);
+      html += `<pre><code>${code.join("\n")}</code></pre>`;
+      i++; continue;
+    }
+    if (isRow(line) && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1] || "")) {   // a table
+      closeList();
+      const head = cells(line);
+      let body = "";
+      for (i += 2; isRow(lines[i]); i++) {
+        body += `<tr>${cells(lines[i]).map((c) => `<td${looksLikeNumber(c) ? ' class="num"' : ""}>${c}</td>`).join("")}</tr>`;
+      }
+      html += `<div class="md-table"><table><tr>${head.map((c) => `<th>${c}</th>`).join("")}</tr>${body}</table></div>`;
+      continue;
+    }
+    const ul = line.match(/^\s*[-*•] (.*)/), ol = line.match(/^\s*\d+[.)] (.*)/);
+    const kind = ul ? "ul" : ol ? "ol" : null;
+    if (kind !== list) { closeList(); if (kind) { html += `<${kind}>`; list = kind; } }
+    if (kind) html += `<li>${inline((ul || ol)[1])}</li>`;
+    else if (/^#{1,6} /.test(line)) html += `<h3>${inline(line.replace(/^#+ /, ""))}</h3>`;
+    else if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) html += "<hr>";
+    else if (line.trim()) html += `<p>${inline(line)}</p>`;
+    i++;
   }
-  if (inList) html += "</ul>";
-  return html.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+  closeList();
+  return html;
 }
 
 // ===================================================================== VIEWS
 const views = {
   // ---------------------------------------------------------------- dashboard
   async dashboard() {
-    const [d, ins, fc] = await Promise.all([api(cap("/dashboard")), api(cap("/insights")), api(cap("/forecast?days=90"))]);
+    const [d, ins, fc, pc] = await Promise.all([api(cap("/dashboard")), api(cap("/insights")),
+      api(cap("/forecast?days=90")), api(cap("/profit-change"))]);
     const max = Math.max(1, ...d.months.flatMap((m) => [m.income, m.expenses]));
     return `
       <h1>Dashboard</h1>
@@ -126,6 +159,15 @@ const views = {
         <div class="card"><h2>Where the money goes <span class="small muted">this year</span></h2>
           ${spendBars(d.top_expenses)}</div>
       </div>
+      <div class="two">
+      <div class="card link-card" onclick="go('profit')" title="See why profit changed">
+        <h2>${esc(pc.label)} vs. ${esc(pc.prev_label.split(" ")[0])}</h2>
+        <div class="row" style="align-items:baseline">
+          <div class="stat"><div class="value ${pc.change < 0 ? "neg" : pc.change > 0 ? "pos" : ""}">${pc.change > 0 ? "▲ " : pc.change < 0 ? "▼ " : ""}${money(Math.abs(pc.change))}</div></div>
+          <div class="small muted">profit ${pc.change > 0 ? "up" : pc.change < 0 ? "down" : "unchanged"}</div>
+          <button class="small ghost" style="flex:0 0 auto">Why? →</button>
+        </div>
+        <p class="small muted" style="margin:6px 0 0">${esc(pc.summary[1] || pc.summary[0])}</p></div>
       <div class="card link-card" onclick="go('forecast')" title="Open the cash forecast">
         <h2>Cash in 90 days <span class="small muted">if nothing new happens</span></h2>
         <div class="row" style="align-items:baseline">
@@ -134,6 +176,7 @@ const views = {
             ${fc.first_negative ? `<br><span class="pill bad">⚠ could go below $0 on ${esc(fc.first_negative)}</span>` : ""}</div>
           <button class="small ghost" style="flex:0 0 auto">See forecast →</button>
         </div></div>
+      </div>
       ${d.low_stock.length ? `<div class="card">📦 <strong>Running low:</strong>
         ${d.low_stock.map((i) => `${esc(i.name)} (${i.qty_on_hand} left)`).join(", ")}
         <button class="small" onclick="go('products')">Restock</button></div>` : ""}
@@ -170,9 +213,20 @@ const views = {
           <input name="description" placeholder="Description" style="width:100%;margin-bottom:8px" required>
           <div class="row">
             <select name="bank_account_id">${accountOptions(BANKS)}</select>
-            <select name="category_account_id">${accountOptions(CATEGORIES)}</select>
+            <select name="category_account_id" id="qCategory">${accountOptions(CATEGORIES)}</select>
           </div>
-          <button>Save</button>
+          <!-- Split: one payment shared between several categories -->
+          <div id="splitBox" class="split-box hidden">
+            <div id="splitRows">${splitRow()}${splitRow()}</div>
+            <div class="row" style="align-items:center">
+              <button type="button" class="ghost small" id="addSplit" style="flex:0 0 auto">+ Category</button>
+              <span id="splitLeft" class="small muted" aria-live="polite"></span>
+            </div>
+          </div>
+          <div class="row" style="align-items:center">
+            <button>Save</button>
+            <button type="button" class="ghost small" id="splitToggle" style="flex:0 0 auto">✂ Split</button>
+          </div>
         </form>
         <form class="card" id="importForm">
           <h2>Import bank / card CSV</h2>
@@ -683,6 +737,13 @@ const views = {
     const rows = (list) => list.map((r) => `<tr><td>${esc(r.name)}</td><td class="num">${money(r.balance)}</td></tr>`).join("");
     return `
       <h1>Reports</h1>
+      <div class="card row packet" style="align-items:center">
+        <div style="flex:1 1 260px"><strong>📦 Accountant packet</strong>
+          <div class="small muted">One zip with the year's P&amp;L, balance sheet, general ledger, unpaid invoices and bills,
+            sales tax, 1099s, mileage, inventory and every receipt. Send it to your accountant.</div></div>
+        ${[0, 1].map((n) => { const y = new Date().getFullYear() - n;
+          return `<a href="${cap(`/export/accountant-${y}.zip`)}" style="flex:0 0 auto"><button type="button" class="${n ? "ghost " : ""}small">⬇ ${y}</button></a>`; }).join("")}
+      </div>
       <form class="card row" id="rangeForm">
         <label class="small">From <input type="date" name="start" value="${start}"></label>
         <label class="small">To <input type="date" name="end" value="${end}"></label>
@@ -752,17 +813,214 @@ const views = {
       </table></div>`;
   },
 
-  // ----------------------------------------------------------------------- ask
-  async ask() {
+  // --------------------------------------------------------------- time
+  async time() {
+    const [t, customers] = await Promise.all([api(cap("/time")), api(cap("/customers"))]);
+    setTimer(t.running);
+    const custOptions = customers.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+    const rate = localStorage[`rate:${state.company}`] || "";
+    if (!customers.length) {
+      return `<h1>Time tracking</h1><div class="card">Add a customer first (on <a onclick="go('invoices')">Invoices &amp; customers</a>), then track time for them here.</div>`;
+    }
+    const r = t.running;
     return `
-      <h1>Ask your books ✨</h1>
-      ${state.ai ? "" : `<div class="card muted">AI is off. Install the <code>anthropic</code> package and run <code>ant auth login</code> (or set ANTHROPIC_API_KEY), then restart the app.</div>`}
-      <p class="muted small">Numbers are calculated by BookNest first. Claude only explains them, so it doesn't do the math itself.</p>
-      <div class="chat" id="chat">${state.chat.map((m) =>
-        `<div class="bubble ${m.role}">${m.role === "bot" ? markdown(m.text) : esc(m.text)}</div>`).join("")}</div>
-      <form id="askForm" class="row"><input name="question" placeholder="e.g. Who owes me the most money?" required ${state.ai ? "" : "disabled"}><button ${state.ai ? "" : "disabled"}>Ask</button></form>`;
+      <h1>Time tracking</h1>
+      <p class="muted">Track hours with the timer, or type them in afterwards. When you're ready,
+        "Bill these hours" turns a customer's unbilled time into an invoice: one line per entry.</p>
+      <div class="two">
+        ${r ? `<div class="card timer-card running">
+            <h2>⏱ Timer running</h2>
+            <div class="timer-clock" id="timerClock" aria-live="off">${clock(r.elapsed)}</div>
+            <p><strong>${esc(r.customer)}</strong> · ${esc(r.description)} <span class="small muted">at ${money(r.rate)}/h</span></p>
+            <button id="stopTimer">■ Stop and save</button></div>`
+        : `<form class="card timer-card" id="timerForm"><h2>⏱ Start a timer</h2>
+            <div class="row"><select name="customer_id">${custOptions}</select>
+              <input name="rate" placeholder="Rate / hour" value="${esc(rate)}" style="flex:0 0 120px"></div>
+            <input name="description" placeholder="What are you working on?" style="width:100%;margin-bottom:8px">
+            <button>▶ Start</button>
+            <p class="small muted">The timer keeps running if you close the page. Time is rounded up to the next minute.</p></form>`}
+        <form class="card" id="timeForm"><h2>Add time by hand</h2>
+          <div class="row"><select name="customer_id">${custOptions}</select>
+            <input type="date" name="date" value="${today()}" required style="flex:0 0 160px"></div>
+          <div class="row"><input name="hours" placeholder="Hours (1.5 or 1:30)" required>
+            <input name="rate" placeholder="Rate / hour" value="${esc(rate)}"></div>
+          <input name="description" placeholder="Description" style="width:100%;margin-bottom:8px">
+          <button>Add time</button></form>
+      </div>
+      <div class="card"><h2>Ready to bill</h2><table>
+        <tr><th>Customer</th><th class="num">Hours</th><th class="num">Amount</th><th></th></tr>
+        ${t.unbilled.map((u) => `<tr><td>${esc(u.customer)}</td><td class="num">${hm(u.minutes)}</td><td class="num">${money(u.amount)}</td>
+          <td class="num"><button class="small" data-bill-time="${u.customer_id}" data-label="${esc(u.customer)}">Bill these hours →</button></td></tr>`).join("")
+          || `<tr><td colspan="4" class="muted">No unbilled time. 🎉</td></tr>`}
+      </table></div>
+      <div class="card"><h2>Time entries</h2><table>
+        <tr><th>Date</th><th>Customer</th><th>Description</th><th class="num">Time</th><th class="num">Rate</th><th class="num">Amount</th><th></th></tr>
+        ${t.entries.map((e) => `<tr><td>${esc(e.date)}</td><td>${esc(e.customer)}</td><td>${esc(e.description)}</td>
+          <td class="num">${hm(e.minutes)}</td><td class="num">${money(e.rate)}</td><td class="num">${money(e.amount)}</td>
+          <td>${e.invoice_id ? `<span class="pill">billed · ${esc(e.invoice_number)}</span>`
+            : `<button class="ghost small" data-del-time="${e.id}" title="Delete">✕</button>`}</td></tr>`).join("")
+          || `<tr><td colspan="7" class="muted">No time yet.</td></tr>`}
+      </table></div>`;
+  },
+
+  // -------------------------------------------------- why did profit change?
+  async profit() {
+    const pc = await api(cap(`/profit-change${state.profitMonth ? `?month=${state.profitMonth}` : ""}`));
+    state.profitMonth = pc.month;
+    const most = Math.max(1, ...pc.drivers.map((d) => Math.abs(d.impact)));
+    const signed = (c) => (c > 0 ? "+" : c < 0 ? "−" : "") + money(Math.abs(c));
+    return `
+      <h1>Why did profit change?</h1>
+      <form class="card row" id="profitForm" style="align-items:center">
+        <label class="small" style="flex:0 0 auto">Month <input type="month" name="month" value="${esc(pc.month)}" max="${today().slice(0, 7)}"></label>
+        <button class="small" style="flex:0 0 auto">Compare</button>
+        <span class="small muted">compared with ${esc(pc.prev_label)}${pc.partial ? " (same days, since this month isn't over)" : ""}</span>
+        ${state.ai ? `<button type="button" class="ghost small" id="askProfit" style="flex:0 0 auto">✨ Ask Claude about it</button>` : ""}
+      </form>
+      <div class="grid">
+        ${stat(`Profit · ${pc.label}`, pc.this.net)}
+        ${stat(`Profit · ${pc.prev_label}`, pc.prev.net)}
+        ${stat("Change", pc.change, pc.change > 0 ? "▲ up" : pc.change < 0 ? "▼ down" : "no change")}
+      </div>
+      <div class="card"><h2>In plain English</h2>
+        <ul class="explain">${pc.summary.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>
+      <div class="card"><h2>What moved profit <span class="small muted">biggest effect first</span></h2>
+        ${pc.drivers.length ? `<div class="dv" role="list">
+          ${pc.drivers.slice(0, 10).map((d) => `<div class="dv-row" role="listitem"
+              title="${esc(d.account)}: ${money(d.prev)} → ${money(d.this)}">
+            <span class="dv-name">${esc(d.account)}</span>
+            <span class="dv-left">${d.impact < 0 ? `<i class="dv-bar hurt" style="width:${(Math.abs(d.impact) / most) * 100}%"></i>` : ""}</span>
+            <span class="dv-right">${d.impact > 0 ? `<i class="dv-bar helped" style="width:${(d.impact / most) * 100}%"></i>` : ""}</span>
+            <span class="dv-val">${d.impact > 0 ? "▲" : "▼"} ${signed(d.impact)} <span class="small muted">${d.impact > 0 ? "helped" : "hurt"}</span></span>
+          </div>`).join("")}</div>
+          <div class="small muted dv-legend"><span>◀ hurt profit</span><span>helped profit ▶</span></div>
+          <details class="small"><summary>Show as a table</summary><table>
+            <tr><th>Account</th><th class="num">${esc(pc.prev_label)}</th><th class="num">${esc(pc.label)}</th><th class="num">Effect on profit</th></tr>
+            ${pc.drivers.map((d) => `<tr><td>${esc(d.account)} <span class="small muted">${d.type}</span></td><td class="num">${money(d.prev)}</td>
+              <td class="num">${money(d.this)}</td><td class="num ${d.impact < 0 ? "neg" : "pos"}">${signed(d.impact)}</td></tr>`).join("")}
+          </table></details>`
+        : `<p class="muted">Nothing changed between these months.</p>`}
+      </div>
+      ${pc.customers.length ? `<div class="card"><h2>Invoiced by customer</h2><table>
+        <tr><th>Customer</th><th class="num">${esc(pc.prev_label)}</th><th class="num">${esc(pc.label)}</th><th class="num">Change</th></tr>
+        ${pc.customers.map((c) => `<tr><td>${esc(c.name)}</td><td class="num">${money(c.prev)}</td><td class="num">${money(c.this)}</td>
+          <td class="num ${c.change < 0 ? "neg" : "pos"}">${signed(c.change)}</td></tr>`).join("")}</table></div>` : ""}`;
+  },
+
+  // ----------------------------------------------------------------------- ask
+  // A chat about your books. Messages are kept in this browser (localStorage,
+  // per company), and the last few are sent along so follow-ups work.
+  async ask() {
+    const suggestions = ["Who owes me the most money?", "Why was profit different last month?",
+      "What are my biggest expenses this year?", "Will I have enough cash for next month's bills?",
+      "How much unbilled time do I have?", "¿Cuánto gané este año?"];
+    return `
+      <div class="chat-page">
+        <div class="chat-head">
+          <h1>Ask your books ✨</h1>
+          ${state.chat.length ? `<button class="ghost small" id="newChat" style="flex:0 0 auto">＋ New chat</button>` : ""}
+        </div>
+        ${state.ai ? "" : `<div class="card muted">AI is off. Install the <code>anthropic</code> package and run <code>ant auth login</code> (or set ANTHROPIC_API_KEY), then restart the app.</div>`}
+        <div class="chat" id="chat" aria-live="polite">
+          ${state.chat.length ? state.chat.map(chatMessage).join("") : `
+            <div class="chat-welcome">
+              <div class="avatar big">🪺</div>
+              <h2>What would you like to know?</h2>
+              <p class="small muted">BookNest works out the numbers first; Claude explains them. Ask in any language.</p>
+              <div class="chips">${suggestions.map((q) => `<button class="chip" data-suggest="${esc(q)}" ${state.ai ? "" : "disabled"}>${esc(q)}</button>`).join("")}</div>
+            </div>`}
+        </div>
+        <form id="askForm" class="composer">
+          <textarea name="question" id="askInput" rows="1" placeholder="Message your books… (Enter to send, Shift+Enter for a new line)"
+            required ${state.ai ? "" : "disabled"}></textarea>
+          <button aria-label="Send" title="Send" ${state.ai ? "" : "disabled"}>➤</button>
+        </form>
+      </div>`;
   },
 };
+
+// ------------------------------------------------------------- chat helpers
+function chatMessage(m, i) {
+  const bot = m.role === "assistant";
+  return `<div class="msg ${bot ? "bot" : "user"}">
+    ${bot ? `<div class="avatar" aria-hidden="true">🪺</div>` : ""}
+    <div class="msg-body">
+      <div class="bubble ${bot ? "bot" : "user"} ${m.error ? "error" : ""}">${bot ? markdown(m.text) : esc(m.text).replace(/\n/g, "<br>")}</div>
+      ${bot && !m.error ? `<div class="msg-actions"><button class="ghost small" data-copy="${i}" title="Copy answer">⧉ Copy</button></div>` : ""}
+    </div></div>`;
+}
+const chatKey = () => `chat:${state.company}`;
+function loadChat() {
+  try {
+    state.chat = (JSON.parse(localStorage[chatKey()] || "[]"))
+      .map((m) => ({ ...m, role: m.role === "bot" ? "assistant" : m.role }));   // older saves used "bot"
+  } catch { state.chat = []; }
+}
+const saveChat = () => { localStorage[chatKey()] = JSON.stringify(state.chat.slice(-40)); };
+
+async function sendChat(question) {
+  question = question.trim();
+  if (!question) return;
+  // Errors aren't real answers, so they aren't sent back as history
+  const history = state.chat.filter((m) => !m.error).map(({ role, text }) => ({ role, text }));
+  state.chat.push({ role: "user", text: question });
+  saveChat();
+  await render();
+  $("#chat").insertAdjacentHTML("beforeend",
+    `<div class="msg bot" id="typing"><div class="avatar" aria-hidden="true">🪺</div><div class="bubble bot typing" aria-label="Thinking"><span></span><span></span><span></span></div></div>`);
+  scrollChat();
+  try {
+    const r = await fetch(cap("/ask"), { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ question, history }) }).then((x) => x.json());
+    state.chat.push(r.answer ? { role: "assistant", text: r.answer } : { role: "assistant", text: r.error || "No answer", error: true });
+  } catch (err) {
+    state.chat.push({ role: "assistant", text: "Couldn't reach BookNest: " + err.message, error: true });
+  }
+  saveChat();
+  await render();
+}
+function scrollChat() {
+  const c = $("#chat");
+  if (c) c.scrollTop = c.scrollHeight;
+}
+
+// ------------------------------------------------------------- time helpers
+const clock = (sec) => { sec = Math.max(0, Math.floor(sec)); const p = (n) => String(n).padStart(2, "0");
+  return `${Math.floor(sec / 3600)}:${p(Math.floor(sec / 60) % 60)}:${p(sec % 60)}`; };
+const hm = (min) => `${Math.floor(min / 60)}h ${String(min % 60).padStart(2, "0")}m`;
+// The server says how many seconds the timer has run; we count up from there
+// using our own clock, so the two computers' clocks never need to agree.
+function setTimer(running) {
+  state.timer = running ? { ...running, base: running.elapsed, since: Date.now() } : null;
+  $("#timerChip").classList.toggle("hidden", !running);
+  tickTimer();
+}
+function tickTimer() {
+  if (!state.timer) return;
+  const text = clock(state.timer.base + (Date.now() - state.timer.since) / 1000);
+  $("#timerChipClock").textContent = text;
+  const big = $("#timerClock");
+  if (big) big.textContent = text;
+}
+setInterval(tickTimer, 1000);
+
+// One row of a split: category + amount
+function splitRow() {
+  return `<div class="row splitRow"><select class="spCat">${accountOptions(CATEGORIES)}</select>
+    <input class="spAmt" placeholder="0.00" style="flex:0 0 110px" inputmode="decimal">
+    <button type="button" class="ghost small spDel" title="Remove" style="flex:0 0 auto">✕</button></div>`;
+}
+// Live "left to assign" under the split rows
+function updateSplitLeft() {
+  const box = $("#splitBox");
+  if (!box || box.classList.contains("hidden")) return;
+  const total = Math.abs(cents($("#quickForm [name=amount]").value));
+  const used = [...box.querySelectorAll(".spAmt")].reduce((s, i) => s + cents(i.value), 0);
+  const left = total - used, el = $("#splitLeft");
+  el.textContent = !total ? "Enter the full amount above first"
+    : left === 0 ? "✓ Fully assigned" : left > 0 ? `${money(left)} left to assign` : `Over by ${money(-left)}`;
+  el.className = "small " + (left === 0 && total ? "pos" : left < 0 ? "neg" : "muted");
+}
 
 // Small HTML builders reused by several views
 function stat(label, value, note = "") {
@@ -961,7 +1219,8 @@ function txnTable(txns, deletable) {
   return `<table><tr><th>Date</th><th>Description</th><th>Accounts</th><th class="num">Debit</th><th class="num">Credit</th><th></th></tr>
     ${txns.map((t) => `<tr>
       <td>${esc(t.date)}</td>
-      <td>${esc(t.description)} ${t.reviewed ? "" : `<span class="pill warn">review</span>`}</td>
+      <td>${esc(t.description)} ${t.reviewed ? "" : `<span class="pill warn">review</span>`}
+        ${t.lines.length > 2 && ["manual", "import"].includes(t.source) ? `<span class="pill muted-pill">split</span>` : ""}</td>
       <td>${t.lines.map((l) => esc(l.name)).join("<br>")}</td>
       <td class="num">${t.lines.map((l) => (l.amount > 0 ? money(l.amount) : "")).join("<br>")}</td>
       <td class="num">${t.lines.map((l) => (l.amount < 0 ? money(-l.amount) : "")).join("<br>")}</td>
@@ -1005,7 +1264,20 @@ function updateRecSummary() {
     <div class="${diff === 0 ? "diff-ok" : "diff-bad"}">Difference ${money(diff)}</div>`;
   $("#recFinish").disabled = diff !== 0;
 }
-document.addEventListener("input", () => { updateInvoiceTotals(); updateJournalDiff(); });
+document.addEventListener("input", (e) => {
+  updateInvoiceTotals(); updateJournalDiff(); updateSplitLeft();
+  if (e.target.id === "askInput") {        // grow the chat box with its text (up to a limit)
+    e.target.style.height = "auto";
+    e.target.style.height = Math.min(e.target.scrollHeight, 180) + "px";
+  }
+});
+// In the chat box, Enter sends and Shift+Enter starts a new line
+document.addEventListener("keydown", (e) => {
+  if (e.target.id === "askInput" && e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    e.target.form.requestSubmit();
+  }
+});
 document.addEventListener("change", (e) => {
   const t = e.target;
   if (t.id === "receiptFile") onReceiptChosen(t.files[0]);
@@ -1033,7 +1305,25 @@ async function handleSubmit(e) {
   const f = e.target, d = formData(f);
   const post = (path, body) => api(cap(path), { method: "POST", body });
   switch (f.id) {
-    case "quickForm": await post("/transactions", d); toast("Saved"); break;
+    case "quickForm": {
+      if (!$("#splitBox").classList.contains("hidden")) {
+        // Split mode: send the parts instead of one category
+        d.splits = [...document.querySelectorAll(".splitRow")]
+          .map((r) => ({ account_id: r.querySelector(".spCat").value, amount: r.querySelector(".spAmt").value }))
+          .filter((sp) => sp.amount);
+        delete d.category_account_id;
+      }
+      await post("/transactions", d);
+      toast(d.splits ? `Saved, split ${d.splits.length} ways` : "Saved");
+      break;
+    }
+    case "timerForm":
+      localStorage[`rate:${state.company}`] = d.rate;          // remember the rate for next time
+      await post("/time/start", d); toast("Timer started"); break;
+    case "timeForm":
+      localStorage[`rate:${state.company}`] = d.rate;
+      await post("/time", d); toast("Time added"); break;
+    case "profitForm": state.profitMonth = d.month; break;
     case "receiptForm": {
       // A receipt is money spent, so the amount is saved as negative
       const amount = "-" + String(d.amount).replace(/^[-$\s]+/, "");
@@ -1133,16 +1423,7 @@ async function handleSubmit(e) {
       toast("Invoice created");
       break;
     }
-    case "askForm": {
-      state.chat.push({ role: "user", text: d.question });
-      await render();
-      $("#chat").insertAdjacentHTML("beforeend", `<div class="bubble bot typing"><span></span><span></span><span></span></div>`);
-      try {
-        const r = await fetch(cap("/ask"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(d) }).then((x) => x.json());
-        state.chat.push({ role: "bot", text: r.answer || r.error });
-      } catch (err) { state.chat.push({ role: "bot", text: "Error: " + err.message }); }
-      break;
-    }
+    case "askForm": return sendChat(d.question);   // sendChat re-renders itself
   }
   await refreshAccounts();
   render();
@@ -1164,6 +1445,30 @@ async function handleClick(e) {
   if (t.dataset.pay) return openPayDialog(t.dataset);
   if (t.dataset.attach) return openFilesDialog(Number(t.dataset.attach));
   if (t.dataset.fcDays) { state.fcDays = Number(t.dataset.fcDays); return render(); }
+  if (t.closest("#timerChip")) return go("time");
+  if (t.dataset.suggest) return sendChat(t.dataset.suggest);
+  if (t.id === "newChat") { state.chat = []; saveChat(); return render(); }
+  if (t.dataset.copy) {
+    await navigator.clipboard.writeText(state.chat[t.dataset.copy].text).then(() => toast("Copied"), () => toast("Couldn't copy", true));
+    return;
+  }
+  if (t.id === "askProfit") {
+    const month = $("#profitForm [name=month]").value || state.profitMonth;
+    go("ask", false);    // switch page without drawing it: sendChat draws it once
+    return sendChat(`Why did my profit change in ${month} compared with the month before? What should I watch?`);
+  }
+  if (t.id === "splitToggle") {
+    const box = $("#splitBox"), on = box.classList.toggle("hidden") === false;
+    $("#qCategory").classList.toggle("hidden", on);
+    $("#qCategory").disabled = on;        // disabled fields aren't sent with the form
+    t.textContent = on ? "✕ No split" : "✂ Split";
+    return updateSplitLeft();
+  }
+  if (t.id === "addSplit") { $("#splitRows").insertAdjacentHTML("beforeend", splitRow()); return; }
+  if (t.classList.contains("spDel")) {
+    if (document.querySelectorAll(".splitRow").length > 2) t.closest(".splitRow").remove();
+    return updateSplitLeft();
+  }
   if (t.dataset.share) {
     const { url } = await api(cap(`/invoices/${t.dataset.share}/share`), { method: "POST", body: {} });
     try { await navigator.clipboard.writeText(url); toast(`Link to ${t.dataset.label} copied. Paste it into an email to your customer.`); }
@@ -1216,6 +1521,14 @@ async function handleClick(e) {
   } else if (t.dataset.unshare && confirm("Turn this link off? Anyone who has it won't be able to open the invoice.")) {
     await api(cap(`/invoices/${t.dataset.unshare}/share`), { method: "DELETE" });
     toast("Link turned off");
+  } else if (t.id === "stopTimer") {
+    await api(cap("/time/stop"), { method: "POST", body: {} });
+    toast("Time saved");
+  } else if (t.dataset.billTime && confirm(`Create an invoice for ${t.dataset.label}'s unbilled hours? It's dated today and due in 30 days.`)) {
+    await api(cap("/time/bill"), { method: "POST", body: { customer_id: t.dataset.billTime, issue_date: today(), due_date: inDays(30) } });
+    toast(`Invoice created for ${t.dataset.label}. Find it under Invoices & customers.`);
+  } else if (t.dataset.delTime && confirm("Delete this time entry?")) {
+    await api(cap(`/time/${t.dataset.delTime}`), { method: "DELETE" });
   } else if (t.dataset.delTrip && confirm("Delete this trip?")) {
     await api(cap(`/mileage/${t.dataset.delTrip}`), { method: "DELETE" });
   } else if (t.dataset.del && confirm("Delete this transaction?")) {
@@ -1376,15 +1689,16 @@ async function render() {
   if (!state.company) { $("#view").innerHTML = ""; return; }
   try { $("#view").innerHTML = await views[state.view](); } catch { /* toast already shown */ }
   updateInvoiceTotals(); updateJournalDiff(); updateRecSummary();
+  if (state.view === "ask") { scrollChat(); $("#askInput")?.focus(); }
   const pending = await fetch(cap("/transactions?unreviewed=1")).then((r) => r.json());
   $("#reviewBadge").textContent = pending.length || "";
 }
-function go(view) {
+function go(view, draw = true) {
   state.view = view;
   document.body.classList.remove("menu-open");   // phones: hide the menu again
   const navView = view === "register" ? "accounts" : view;
   document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === navView));
-  render();
+  if (draw) render();
 }
 window.go = go; // used by inline onclick handlers
 
@@ -1410,12 +1724,14 @@ async function loadCompanies(selectId) {
   state.txFilter = {}; state.rec = null;
   await refreshAccounts();
   state.items = await fetch(cap("/items")).then((r) => r.json());
+  loadChat();
+  setTimer((await fetch(cap("/time")).then((r) => r.json())).running);
   // Create any recurring transactions/invoices that have come due since last time
   const run = await api(cap("/recurring/run"), { method: "POST", body: {} });
   if (run.created) toast(`${run.created} recurring item(s) created`);
   render();
 }
-$("#company").addEventListener("change", (e) => { state.chat = []; loadCompanies(e.target.value); });
+$("#company").addEventListener("change", (e) => { state.profitMonth = null; loadCompanies(e.target.value); });
 
 // ================================================================ dark mode
 function toggleTheme(force) {

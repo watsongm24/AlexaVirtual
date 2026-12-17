@@ -100,6 +100,17 @@ lg.run_recurring(cid)
 for code, monthly in [("6000", 35_000), ("6400", 180_000), ("6500", 8_000), ("4000", 300_000)]:
     lg.set_budget(cid, A(code), monthly)
 
+# Time tracking: hours for Acme, some already billed and some still to bill
+for days, hours, what in [(12, "3", "Menu layout drafts"), (11, "1:45", "Client call + revisions")]:
+    lg.add_time(cid, acme, d(days), hours, what, 9_500)
+lg.bill_time(cid, acme, d(10), d(-20))
+for days, hours, what in [(5, "2.5", "Spring promo poster"), (3, "0:40", "Social media sizes"), (1, "1.25", "Poster revisions")]:
+    lg.add_time(cid, acme, d(days), hours, what, 9_500)
+lg.add_time(cid, river, d(2), "2", "Brochure photo selection", 8_000)
+
+# One card payment split between two categories
+lg.split_entry(cid, d(8), "Costco run (supplies + team lunch)", -16_480, A("2000"), [(A("6300"), 11_230), (A("6200"), 5_250)])
+
 # Reconcile checking through ~2 months ago, so the reconcile screen has history
 info = lg.reconcile_start(cid, A("1000"), d(60))
 lg.reconcile_finish(cid, A("1000"), d(60), info["beginning_balance"] + sum(l["amount"] for l in info["lines"]),

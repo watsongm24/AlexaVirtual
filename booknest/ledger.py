@@ -21,7 +21,7 @@ import json
 import re
 import secrets
 import sqlite3
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 # ---------------------------------------------------------------------------
@@ -54,6 +54,11 @@ def fmt(cents: int) -> str:
     sign = "-" if cents < 0 else ""
     cents = abs(cents)
     return f"{sign}{cents // 100:,}.{cents % 100:02d}"
+
+
+def usd(cents: int) -> str:
+    """Integer cents -> '$1,234.56' or '-$5.00' (for sentences)."""
+    return ("-$" if cents < 0 else "$") + fmt(abs(cents))
 
 
 # ---------------------------------------------------------------------------
@@ -308,6 +313,20 @@ CREATE TABLE IF NOT EXISTS trips (
     miles       TEXT NOT NULL              -- text Decimal, so 12.4 miles stays exact
 );
 
+-- Hours worked for a customer. A running timer has started_at set and
+-- minutes = 0; stopping it fills in minutes. invoice_id is set once billed.
+CREATE TABLE IF NOT EXISTS time_entries (
+    id          INTEGER PRIMARY KEY,
+    company_id  INTEGER NOT NULL REFERENCES companies(id),
+    customer_id INTEGER NOT NULL REFERENCES customers(id),
+    date        TEXT NOT NULL,
+    description TEXT NOT NULL,
+    minutes     INTEGER NOT NULL DEFAULT 0,
+    rate        INTEGER NOT NULL,          -- cents per hour
+    started_at  TEXT,                      -- ISO datetime while the timer runs
+    invoice_id  INTEGER REFERENCES invoices(id)
+);
+
 -- "If a bank description contains X, file it under account Y."
 CREATE TABLE IF NOT EXISTS rules (
     id          INTEGER PRIMARY KEY,
@@ -378,8 +397,9 @@ class Ledger:
     """
 
     def __init__(self, path: str = "booknest.db"):
-        # check_same_thread=False lets Flask's threads share this connection;
-        # a simple lock-free approach that is fine for a single-user desktop app.
+        # check_same_thread=False lets Flask's threads share this connection.
+        # A connection can't be used by two threads AT ONCE, so app.py makes
+        # requests take turns (see lock_database there).
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row      # rows behave like dicts
         self.db.execute("PRAGMA foreign_keys = ON")
@@ -566,6 +586,27 @@ class Ledger:
             **kw,
         )
 
+    def split_entry(self, company_id, txn_date, description, amount_cents, bank_account_id, splits):
+        """One bank movement shared between several categories.
+
+        Example: a $120 Costco run = $80 Office Supplies + $40 Meals.
+          amount_cents = -12000 (money out)
+          splits       = [(office_id, 8000), (meals_id, 4000)]  (positive parts)
+        The parts must add up to the full amount, to the cent.
+        """
+        if amount_cents == 0:
+            raise LedgerError("Amount can't be zero")
+        if len(splits) < 2:
+            raise LedgerError("A split needs at least two categories")
+        if any(part <= 0 for _, part in splits):
+            raise LedgerError("Each split amount must be more than zero")
+        total = sum(part for _, part in splits)
+        if total != abs(amount_cents):
+            raise LedgerError(f"Splits add up to {fmt(total)} but the amount is {fmt(abs(amount_cents))}")
+        sign = -1 if amount_cents > 0 else 1     # money in -> credit categories; out -> debit
+        lines = [(bank_account_id, amount_cents)] + [(acct, sign * part) for acct, part in splits]
+        return self.post(company_id, txn_date, description, lines)
+
     def list_transactions(self, company_id, *, unreviewed_only=False, limit=500,
                           q=None, start=None, end=None, account_id=None):
         """Newest first. Optional filters:
@@ -626,6 +667,13 @@ class Ledger:
         if not a:
             raise LedgerError("Attachment not found")
         return a
+
+    def attachments_between(self, company_id, start, end):
+        """Every attached file on transactions dated start..end (for the accountant packet)."""
+        return self._rows("""SELECT a.*, t.date, t.description FROM attachments a
+                               JOIN transactions t ON t.id = a.transaction_id
+                              WHERE a.company_id=? AND t.date BETWEEN ? AND ?
+                              ORDER BY t.date, a.id""", (company_id, start, end))
 
     def delete_attachment(self, company_id, attachment_id):
         a = self.get_attachment(company_id, attachment_id)
@@ -941,6 +989,8 @@ class Ledger:
         tid = self.post(company_id, void_date, f"Void {inv['number']}", lines, source="void", invoice_id=invoice_id)
         with self.db:
             self.db.execute("UPDATE invoices SET status='void' WHERE id=?", (invoice_id,))
+            # Hours that were billed on this invoice become unbilled again
+            self.db.execute("UPDATE time_entries SET invoice_id=NULL WHERE invoice_id=?", (invoice_id,))
             for it in self._rows("""SELECT ii.* FROM invoice_items ii JOIN items i ON i.id=ii.item_id
                                      WHERE ii.invoice_id=? AND i.track_inventory=1""", (invoice_id,)):
                 self._add_stock(company_id, it["item_id"], int(Decimal(it["quantity"])), it["unit_cost"],
@@ -2008,6 +2058,200 @@ class Ledger:
         order = {"warn": 0, "info": 1, "good": 2}
         return sorted(out, key=lambda i: order[i["level"]])
 
+    # ------------------------------------------------------------ time tracking
+    def _time_customer(self, company_id, customer_id):
+        if not self._one("SELECT id FROM customers WHERE id=? AND company_id=?", (customer_id, company_id)):
+            raise LedgerError("Customer not found")
+
+    def running_timer(self, company_id):
+        return self._one("""SELECT t.*, c.name AS customer FROM time_entries t
+                              JOIN customers c ON c.id=t.customer_id
+                             WHERE t.company_id=? AND t.started_at IS NOT NULL""", (company_id,))
+
+    def start_timer(self, company_id, customer_id, description, rate_cents, now=None):
+        """Start the stopwatch. Only one timer runs at a time per company."""
+        self._time_customer(company_id, customer_id)
+        if rate_cents < 0:
+            raise LedgerError("Rate can't be negative")
+        if self.running_timer(company_id):
+            raise LedgerError("A timer is already running. Stop it first.")
+        now = now or datetime.now()
+        with self.db:
+            return self.db.execute(
+                """INSERT INTO time_entries (company_id, customer_id, date, description, rate, started_at)
+                   VALUES (?,?,?,?,?,?)""",
+                (company_id, customer_id, now.date().isoformat(),
+                 description.strip() or "Work", rate_cents, now.isoformat(timespec="seconds"))).lastrowid
+
+    def stop_timer(self, company_id, now=None):
+        """Stop the stopwatch and save the time, rounded UP to the next whole minute."""
+        t = self.running_timer(company_id)
+        if not t:
+            raise LedgerError("No timer is running")
+        now = now or datetime.now()
+        seconds = (now - datetime.fromisoformat(t["started_at"])).total_seconds()
+        minutes = max(1, -(-int(seconds) // 60))      # -(-a // b) = ceiling division
+        with self.db:
+            self.db.execute("UPDATE time_entries SET minutes=?, started_at=NULL WHERE id=?", (minutes, t["id"]))
+        return t["id"]
+
+    def add_time(self, company_id, customer_id, work_date, hours, description, rate_cents):
+        """Type in time after the fact, e.g. hours="1.5" or "1:30"."""
+        self._time_customer(company_id, customer_id)
+        date.fromisoformat(work_date)
+        minutes = _parse_hours(hours)
+        if rate_cents < 0:
+            raise LedgerError("Rate can't be negative")
+        with self.db:
+            return self.db.execute(
+                """INSERT INTO time_entries (company_id, customer_id, date, description, minutes, rate)
+                   VALUES (?,?,?,?,?,?)""",
+                (company_id, customer_id, work_date, description.strip() or "Work", minutes, rate_cents)).lastrowid
+
+    def delete_time(self, company_id, entry_id):
+        t = self._one("SELECT * FROM time_entries WHERE id=? AND company_id=?", (entry_id, company_id))
+        if not t:
+            raise LedgerError("Time entry not found")
+        if t["invoice_id"]:
+            raise LedgerError("This time is on an invoice. Void the invoice first.")
+        with self.db:
+            self.db.execute("DELETE FROM time_entries WHERE id=?", (entry_id,))
+
+    def list_time(self, company_id):
+        rows = self._rows("""SELECT t.*, c.name AS customer, i.number AS invoice_number
+                               FROM time_entries t JOIN customers c ON c.id=t.customer_id
+                               LEFT JOIN invoices i ON i.id=t.invoice_id
+                              WHERE t.company_id=? AND t.started_at IS NULL
+                              ORDER BY t.date DESC, t.id DESC""", (company_id,))
+        for r in rows:
+            r["amount"] = _time_amount(r["minutes"], r["rate"])
+        # Unbilled totals per customer, for the "Bill these hours" buttons
+        unbilled = {}
+        for r in rows:
+            if not r["invoice_id"]:
+                u = unbilled.setdefault(r["customer_id"], {"customer_id": r["customer_id"],
+                                                           "customer": r["customer"], "minutes": 0, "amount": 0})
+                u["minutes"] += r["minutes"]
+                u["amount"] += r["amount"]
+        running = self.running_timer(company_id)
+        if running:
+            # Seconds so far, worked out HERE so the browser's clock and time
+            # zone don't matter: it just counts up from this number.
+            running["elapsed"] = max(0, int((datetime.now() - datetime.fromisoformat(running["started_at"])).total_seconds()))
+        return {"entries": rows, "unbilled": sorted(unbilled.values(), key=lambda u: -u["amount"]),
+                "running": running}
+
+    def bill_time(self, company_id, customer_id, issue_date, due_date, tax_rate="0", entry_ids=None):
+        """Turn a customer's unbilled hours into one invoice (a line per entry).
+        entry_ids=None bills all of their unbilled time."""
+        self._time_customer(company_id, customer_id)
+        sql = """SELECT * FROM time_entries WHERE company_id=? AND customer_id=?
+                    AND invoice_id IS NULL AND started_at IS NULL"""
+        rows = self._rows(sql + " ORDER BY date, id", (company_id, customer_id))
+        if entry_ids is not None:
+            wanted = {int(i) for i in entry_ids}
+            rows = [r for r in rows if r["id"] in wanted]
+            if len(rows) != len(wanted):
+                raise LedgerError("Some of that time is already billed or belongs to another customer")
+        if not rows:
+            raise LedgerError("No unbilled time for this customer")
+        # One invoice line per entry: quantity = hours, price = hourly rate.
+        # (Decimal(cents) / 100 gives an exact "95.00"-style price, no floats.)
+        items = [{"description": f"{r['date']} · {r['description']}",
+                  "quantity": str(_hours(r["minutes"])), "unit_price": str(Decimal(r["rate"]) / 100)}
+                 for r in rows]
+        inv_id = self.create_invoice(company_id, customer_id, issue_date, due_date, items, tax_rate)
+        with self.db:
+            self.db.executemany("UPDATE time_entries SET invoice_id=? WHERE id=?", [(inv_id, r["id"]) for r in rows])
+            self._log(company_id, "time", f"Billed {len(rows)} time entries on invoice #{inv_id}")
+        return inv_id
+
+    # -------------------------------------------------- why did profit change?
+    def profit_change(self, company_id, month=None, today=None):
+        """Compare one month with the month before and explain the difference.
+
+        Everything here is plain arithmetic, so it works without AI:
+          - drivers: each income/expense account whose change moved profit,
+                     biggest effect first. impact > 0 means it HELPED profit
+                     (more income, or less spending).
+          - customers: who you invoiced more or less.
+          - summary: a few plain-English sentences built from the above.
+        month: "YYYY-MM" (default: last full month). The current month is
+        compared "so far" against the same days of the month before.
+        """
+        today = today or date.today()
+        if month:
+            y, m = (int(x) for x in month.split("-"))
+        else:
+            y, m = (today.year, today.month - 1) if today.month > 1 else (today.year - 1, 12)
+        start = date(y, m, 1)
+        end = date(y, m, calendar.monthrange(y, m)[1])
+        py, pm = (y, m - 1) if m > 1 else (y - 1, 12)
+        pstart = date(py, pm, 1)
+        pend = date(py, pm, calendar.monthrange(py, pm)[1])
+        partial = start <= today < end
+        if partial:   # month in progress: compare like with like (days 1..today)
+            end = today
+            pend = date(py, pm, min(today.day, calendar.monthrange(py, pm)[1]))
+
+        now = self.profit_and_loss(company_id, start.isoformat(), end.isoformat())
+        before = self.profit_and_loss(company_id, pstart.isoformat(), pend.isoformat())
+        def by_id(p):
+            return {r["id"]: r for r in p["income"] + p["expenses"]}
+        a, b = by_id(now), by_id(before)
+        drivers = []
+        for acct_id in set(a) | set(b):
+            r = a.get(acct_id) or b.get(acct_id)
+            this, prev = a.get(acct_id, {}).get("balance", 0), b.get(acct_id, {}).get("balance", 0)
+            if this == prev:
+                continue
+            change = this - prev
+            impact = change if r["type"] == "income" else -change
+            drivers.append({"account": r["name"], "type": r["type"], "this": this,
+                            "prev": prev, "change": change, "impact": impact})
+        drivers.sort(key=lambda d: -abs(d["impact"]))
+
+        def sales(s, e):
+            return {r["name"]: r["total"] for r in self._rows(
+                """SELECT c.name, SUM(i.subtotal) AS total FROM invoices i JOIN customers c ON c.id=i.customer_id
+                    WHERE i.company_id=? AND i.status != 'void' AND i.issue_date BETWEEN ? AND ?
+                    GROUP BY c.id""", (company_id, s.isoformat(), e.isoformat()))}
+        sa, sb = sales(start, end), sales(pstart, pend)
+        customers = sorted(({"name": n, "this": sa.get(n, 0), "prev": sb.get(n, 0),
+                             "change": sa.get(n, 0) - sb.get(n, 0)} for n in set(sa) | set(sb)
+                            if sa.get(n, 0) != sb.get(n, 0)), key=lambda c: -abs(c["change"]))
+
+        diff = now["net_income"] - before["net_income"]
+        label = start.strftime("%B %Y") + (" so far" if partial else "")
+        plabel = pstart.strftime("%B")
+        summary = []
+        if not now["income"] and not now["expenses"] and not before["income"] and not before["expenses"]:
+            summary.append(f"No income or expenses recorded in {label} or {plabel}.")
+        else:
+            word = "up" if diff > 0 else "down" if diff < 0 else "unchanged"
+            summary.append(f"Profit in {label} was {usd(now['net_income'])}, "
+                           + (f"{word} {usd(abs(diff))} from {plabel} ({usd(before['net_income'])})."
+                              if diff else f"the same as {plabel}."))
+            for d in drivers[:3]:
+                if d["type"] == "income":
+                    verb = "rose" if d["change"] > 0 else "fell"
+                else:
+                    verb = "went up" if d["change"] > 0 else "went down"
+                effect = "helped" if d["impact"] > 0 else "hurt"
+                summary.append(f"{d['account']} {verb} {usd(abs(d['change']))} "
+                               f"({usd(d['prev'])} → {usd(d['this'])}), which {effect} profit.")
+            if customers:
+                c = customers[0]
+                summary.append(f"Biggest customer change: you invoiced {c['name']} {usd(c['this'])}, "
+                               f"compared with {usd(c['prev'])} in {plabel}.")
+        return {"month": f"{y:04d}-{m:02d}", "label": label, "prev_label": pstart.strftime("%B %Y"),
+                "partial": partial,
+                "this": {"start": start.isoformat(), "end": end.isoformat(), "income": now["total_income"],
+                         "expenses": now["total_expenses"], "net": now["net_income"]},
+                "prev": {"start": pstart.isoformat(), "end": pend.isoformat(), "income": before["total_income"],
+                         "expenses": before["total_expenses"], "net": before["net_income"]},
+                "change": diff, "drivers": drivers, "customers": customers[:8], "summary": summary}
+
     def dashboard(self, company_id):
         """Numbers for the home screen."""
         today = date.today()
@@ -2044,6 +2288,36 @@ class Ledger:
                                    key=lambda e: -e["amount"]),
             "months": months,
         }
+
+
+def _parse_hours(text) -> int:
+    """'1.5' -> 90 minutes, '1:30' -> 90, '45m' -> 45. Returns whole minutes."""
+    raw = str(text or "").strip().lower()
+    try:
+        if re.fullmatch(r"\d+:\d{1,2}", raw):
+            h, mi = raw.split(":")
+            if int(mi) >= 60:
+                raise LedgerError("Minutes must be under 60")
+            minutes = int(h) * 60 + int(mi)
+        elif raw.endswith("m"):
+            minutes = int(Decimal(raw[:-1].strip()))
+        else:
+            minutes = int((Decimal(raw.rstrip("h").strip()) * 60).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError):
+        raise LedgerError(f"Couldn't read hours: {text!r} (try 1.5 or 1:30)")
+    if minutes <= 0 or minutes > 24 * 60:
+        raise LedgerError("Time must be between 1 minute and 24 hours")
+    return minutes
+
+
+def _hours(minutes: int) -> Decimal:
+    """Minutes -> hours with 2 decimals (90 -> 1.50). Invoices bill these hours."""
+    return (Decimal(minutes) / 60).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _time_amount(minutes: int, rate: int) -> int:
+    """What the time is worth, the same way the invoice will price it."""
+    return int((_hours(minutes) * rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def _parse_date(text: str) -> str:

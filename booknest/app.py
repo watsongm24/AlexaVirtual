@@ -19,6 +19,7 @@ import csv
 import hmac
 import io
 import os
+import re
 import secrets
 import sqlite3
 import tempfile
@@ -33,6 +34,7 @@ from flask import (Flask, Response, g, jsonify, redirect, render_template, reque
 
 import ai
 from ledger import Ledger, LedgerError, fmt, to_cents
+from werkzeug.utils import secure_filename
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 app = Flask(__name__, static_folder=os.path.join(HERE, "static"),
@@ -205,11 +207,17 @@ def create_transaction(cid):
     """Two shapes are accepted:
        simple  -> {date, description, amount, bank_account_id, category_account_id}
                   (amount negative = money out)
+       split   -> simple, but with splits: [{account_id, amount}, ...] instead of a category
        journal -> {date, description, lines: [{account_id, debit, credit}, ...]}
     """
     b = body()
     if "lines" in b:
         tid = ledger.post(cid, b["date"], b["description"], journal_lines(b["lines"]))
+    elif b.get("splits"):
+        # split -> same as simple, plus splits: [{account_id, amount}, ...] (positive parts)
+        tid = ledger.split_entry(cid, b["date"], b["description"], to_cents(b["amount"]),
+                                 int(b["bank_account_id"]),
+                                 [(int(sp["account_id"]), to_cents(sp["amount"])) for sp in b["splits"]])
     else:
         tid = ledger.simple_entry(cid, b["date"], b["description"], to_cents(b["amount"]),
                                   int(b["bank_account_id"]), int(b["category_account_id"]))
@@ -770,6 +778,172 @@ def export_csv(cid):
                     headers={"Content-Disposition": "attachment; filename=transactions.csv"})
 
 
+# ------------------------------------------------------------------ time
+@app.get("/api/<int:cid>/time")
+def time_entries(cid):
+    return jsonify(ledger.list_time(cid))
+
+
+@app.post("/api/<int:cid>/time")
+def add_time(cid):
+    b = body()
+    eid = ledger.add_time(cid, int(b["customer_id"]), b["date"], b["hours"],
+                          b.get("description", ""), to_cents(b.get("rate") or 0))
+    return jsonify({"id": eid})
+
+
+@app.post("/api/<int:cid>/time/start")
+def start_timer(cid):
+    b = body()
+    eid = ledger.start_timer(cid, int(b["customer_id"]), b.get("description", ""), to_cents(b.get("rate") or 0))
+    return jsonify({"id": eid})
+
+
+@app.post("/api/<int:cid>/time/stop")
+def stop_timer(cid):
+    return jsonify({"id": ledger.stop_timer(cid)})
+
+
+@app.delete("/api/<int:cid>/time/<int:eid>")
+def delete_time(cid, eid):
+    ledger.delete_time(cid, eid)
+    return jsonify({"ok": True})
+
+
+@app.post("/api/<int:cid>/time/bill")
+def bill_time(cid):
+    b = body()
+    inv = ledger.bill_time(cid, int(b["customer_id"]), b["issue_date"], b["due_date"],
+                           b.get("tax_rate") or "0", b.get("entry_ids"))
+    return jsonify({"id": inv})
+
+
+# ------------------------------------------------------ why did profit change?
+@app.get("/api/<int:cid>/profit-change")
+def profit_change(cid):
+    month = request.args.get("month") or None
+    if month and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
+        raise LedgerError("month must look like 2026-11")
+    return jsonify(ledger.profit_change(cid, month))
+
+
+# ----------------------------------------------------------- accountant packet
+def _csv(rows):
+    """List of rows -> CSV text, with every cell made spreadsheet-safe.
+    A plain number like -1234.50 is left alone (it can't be a formula);
+    any other text gets csv_safe()."""
+    number = re.compile(r"-?\d+(\.\d+)?")
+    out = io.StringIO()
+    w = csv.writer(out)
+    for r in rows:
+        w.writerow([csv_safe(c) if isinstance(c, str) and not number.fullmatch(c) else c for c in r])
+    return out.getvalue()
+
+
+@app.get("/api/<int:cid>/export/accountant-<int:year>.zip")
+def accountant_packet(cid, year):
+    """Everything an accountant asks for at year end, in one zip:
+    reports as CSV files (they open in Excel) plus every receipt from the year."""
+    if not 1900 < year < 3000:
+        raise LedgerError("Pick a sensible year")
+    start, end = f"{year}-01-01", f"{year}-12-31"
+    as_of = min(end, date.today().isoformat())   # this year: balances as of today
+    company = next((c["name"] for c in ledger.list_companies() if c["id"] == cid), None)
+    if company is None:
+        raise LedgerError("Company not found")
+    money = lambda c: fmt(c).replace(",", "")   # plain 1234.56: Excel sorts and sums it
+
+    files = {}
+    pnl = ledger.profit_and_loss(cid, start, end)
+    files["01-profit-and-loss.csv"] = _csv(
+        [["Profit & Loss", f"{start} to {end}"], [], ["Code", "Account", "Amount"], ["", "INCOME", ""]]
+        + [[r["code"], r["name"], money(r["balance"])] for r in pnl["income"]]
+        + [["", "Total income", money(pnl["total_income"])], ["", "EXPENSES", ""]]
+        + [[r["code"], r["name"], money(r["balance"])] for r in pnl["expenses"]]
+        + [["", "Total expenses", money(pnl["total_expenses"])], ["", "NET INCOME", money(pnl["net_income"])]])
+    bs = ledger.balance_sheet(cid, as_of)
+    rows = [["Balance Sheet", f"as of {as_of}"], [], ["Code", "Account", "Amount"]]
+    for title, key in (("ASSETS", "assets"), ("LIABILITIES", "liabilities"), ("EQUITY", "equity")):
+        rows += [["", title, ""]] + [[r["code"], r["name"], money(r["balance"])] for r in bs[key]]
+        rows += [["", f"Total {title.lower()}", money(bs["total_" + key])]]
+    files["02-balance-sheet.csv"] = _csv(rows)
+    tb = ledger.trial_balance(cid, as_of)
+    files["03-trial-balance.csv"] = _csv(
+        [["Trial Balance", f"as of {as_of}"], [], ["Code", "Account", "Debit", "Credit"]]
+        + [[r["code"], r["name"], money(r["raw"]) if r["raw"] > 0 else "", money(-r["raw"]) if r["raw"] < 0 else ""]
+           for r in tb["rows"]]
+        + [["", "Totals", money(tb["total_debits"]), money(tb["total_credits"])]])
+    gl = [["Date", "Transaction", "Description", "Account Code", "Account", "Debit", "Credit"]]
+    for t in reversed(ledger.list_transactions(cid, start=start, end=end, limit=1_000_000)):
+        for l in t["lines"]:
+            gl.append([t["date"], t["id"], t["description"], l["code"], l["name"],
+                       money(l["amount"]) if l["amount"] > 0 else "", money(-l["amount"]) if l["amount"] < 0 else ""])
+    files["04-general-ledger.csv"] = _csv(gl)
+    for name, kind in (("05-unpaid-invoices.csv", "receivable"), ("06-unpaid-bills.csv", "payable")):
+        a = ledger.aging(cid, kind, as_of)
+        files[name] = _csv([["Name"] + a["buckets"] + ["Total"]]
+                           + [[r["name"]] + [money(r[k]) for k in a["buckets"]] + [money(r["total"])] for r in a["rows"]]
+                           + [["TOTAL"] + [money(a["totals"][k]) for k in a["buckets"]] + [money(a["totals"]["total"])]])
+    tax = ledger.sales_tax_summary(cid, start, end)
+    files["07-sales-tax.csv"] = _csv([["Sales tax", f"{start} to {end}"], ["Collected", money(tax["collected"])],
+                                      ["Paid to the government", money(tax["paid"])],
+                                      ["Still owed (today)", money(tax["balance_owed"])]])
+    c1099 = ledger.contractor_1099_report(cid, year)
+    files["08-1099-contractors.csv"] = _csv([["Vendor", "Email", "Paid", "Needs 1099-NEC?"]]
+                                            + [[r["name"], r["email"] or "", money(r["paid"]), "yes" if r["needs_1099"] else "no"]
+                                               for r in c1099["rows"]])
+    m = ledger.mileage_summary(cid, year)
+    files["09-mileage.csv"] = _csv([["Date", "Purpose", "From", "To", "Miles"]]
+                                   + [[t["date"], t["purpose"], t["start_place"], t["end_place"], t["miles"]]
+                                      for t in reversed(m["trips"])]
+                                   + [[], ["Total miles", m["total_miles"]], ["Rate per mile", money(m["rate"])],
+                                      ["Deduction", money(m["deduction"])]])
+    inv = ledger.inventory_report(cid)
+    files["10-inventory-today.csv"] = _csv([["Product", "On hand", "Average cost", "Value"]]
+                                           + [[r["name"], r["qty_on_hand"], money(r["avg_cost"]), money(r["value"])]
+                                              for r in inv["rows"]]
+                                           + [["TOTAL", "", "", money(inv["total_value"])]])
+
+    receipts = ledger.attachments_between(cid, start, end)
+    readme = f"""BookNest accountant packet
+Company: {company}
+Year: {year} ({start} to {end}); balances as of {as_of}
+Created: {date.today().isoformat()}
+
+What's inside
+  01-profit-and-loss.csv   Income and expenses for the year
+  02-balance-sheet.csv     What the business owns and owes
+  03-trial-balance.csv     Every account's debit/credit balance (they should match)
+  04-general-ledger.csv    Every transaction line for the year
+  05-unpaid-invoices.csv   Who owes the business money, by how late
+  06-unpaid-bills.csv      Who the business owes, by how late
+  07-sales-tax.csv         Sales tax collected and paid
+  08-1099-contractors.csv  Payments to vendors marked as 1099 contractors
+  09-mileage.csv           Business trips and the standard-mileage deduction
+  10-inventory-today.csv   Stock on hand today (not at year end)
+  receipts/                {len(receipts)} receipt file(s), named date_transaction-number_original-name
+
+Amounts are in dollars. Books are kept on the accrual basis.
+This packet is a summary for your accountant, not tax advice.
+"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("README.txt", readme)
+        for name, text in files.items():
+            z.writestr(name, "\ufeff" + text)   # the BOM makes Excel read accents correctly
+        for r in receipts:
+            path = os.path.join(FILES_DIR, r["stored_name"])
+            if os.path.exists(path):
+                # secure_filename strips slashes and "..", so a file named
+                # "../../evil" can't escape the receipts/ folder when unzipped
+                safe = secure_filename(r["filename"]) or "receipt"
+                z.write(path, f"receipts/{r['date']}_txn{r['transaction_id']}_{r['id']}_{safe}")
+    buf.seek(0)
+    slug = secure_filename(company) or "company"
+    return send_file(buf, mimetype="application/zip", as_attachment=True,
+                     download_name=f"{slug}-accountant-packet-{year}.zip")
+
+
 # --------------------------------------------------------------------------- AI
 @app.post("/api/<int:cid>/ask")
 def ask(cid):
@@ -785,10 +959,18 @@ def ask(cid):
         "receivables_aging": ledger.aging(cid, "receivable"),
         "cash_flow": ledger.cash_flow(cid, start, end),
         "budget_vs_actual": ledger.budget_vs_actual(cid, start, end),
+        "insights": ledger.insights(cid),
+        "last_month_vs_month_before": ledger.profit_change(cid),
+        "this_month_so_far_vs_last_month": ledger.profit_change(cid, date.today().strftime("%Y-%m")),
+        "cash_forecast_90_days": {k: v for k, v in ledger.cash_forecast(cid, 90).items() if k != "series"},
+        "unbilled_time": ledger.list_time(cid)["unbilled"],
     }
+    b = body()
     try:
         with database_unlocked():
-            answer = ai.ask(body()["question"], context)
+            answer = ai.ask(b.get("question"), context, b.get("history"))
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     except Exception as exc:
         return jsonify({"error": f"AI request failed: {exc}"}), 502
     return jsonify({"answer": answer})

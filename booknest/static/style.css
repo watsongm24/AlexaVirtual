@@ -21,9 +21,10 @@ body { margin: 0; display: flex; min-height: 100vh; background: var(--bg); color
 
 /* Sidebar */
 .sidebar { width: 230px; flex-shrink: 0; background: var(--panel); border-right: 1px solid var(--border);
-  padding: 18px 14px; display: flex; flex-direction: column; gap: 8px; position: sticky; top: 0; height: 100vh; }
+  padding: 18px 14px; display: flex; flex-direction: column; gap: 8px; position: sticky; top: 0; height: 100vh;
+  overflow-y: auto; }            /* a long menu scrolls inside the sidebar instead of spilling out */
 .brand { font-size: 20px; font-weight: 700; margin-bottom: 10px; }
-nav { display: flex; flex-direction: column; margin: 12px 0; flex: 1; }
+nav { display: flex; flex-direction: column; margin: 12px 0; flex: 1 0 auto; }  /* full height, never squashed */
 nav a { padding: 8px 10px; border-radius: 8px; cursor: pointer; color: var(--text); }
 nav a:hover { background: var(--bg); }
 nav a.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
@@ -81,15 +82,76 @@ button.danger { background: var(--danger); }
 .toast { position: fixed; bottom: 22px; right: 22px; background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 8px; z-index: 11; max-width: 420px; }
 .toast.error { background: var(--danger); color: #fff; }
 
-/* Chat for "Ask your books" */
-.chat { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
-.bubble { max-width: 80%; padding: 10px 14px; border-radius: 14px; }
-.bubble.user { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
-.bubble.bot { align-self: flex-start; background: var(--panel); border: 1px solid var(--border); border-bottom-left-radius: 4px; }
-.bubble.bot h3 { font-size: 14px; margin: 6px 0; } .bubble.bot ul { margin: 4px 0; padding-left: 20px; }
-.typing span { display: inline-block; width: 6px; height: 6px; margin: 0 2px; background: var(--muted); border-radius: 50%; animation: blink 1.2s infinite; }
+/* Chat for "Ask your books": a full-height page with the message box
+   pinned to the bottom, like a messaging app */
+.chat-page { display: flex; flex-direction: column; height: calc(100vh - 56px); max-width: 860px; margin: 0 auto; }
+.chat-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.chat-head h1 { margin-bottom: 10px; }
+.chat { flex: 1; min-height: 0; overflow-y: auto;   /* min-height:0 = scroll inside, don't stretch the page */
+   display: flex; flex-direction: column; gap: 14px; padding: 6px 4px 14px; scroll-behavior: smooth; }
+.chat-welcome { margin: auto; text-align: center; max-width: 560px; }
+.chat-welcome h2 { font-size: 20px; margin: 10px 0 4px; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 14px; }
+.chip { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 18px;
+  padding: 7px 14px; font-size: 13px; cursor: pointer; }
+.chip:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.msg { display: flex; gap: 10px; align-items: flex-start; animation: rise .18s ease-out; }
+.msg.user { justify-content: flex-end; }
+.msg-body { max-width: 82%; display: flex; flex-direction: column; }
+.msg.user .msg-body { align-items: flex-end; }
+.avatar { width: 32px; height: 32px; flex: 0 0 32px; border-radius: 50%; display: grid; place-items: center;
+  background: var(--accent-soft); font-size: 17px; }
+.avatar.big { width: 56px; height: 56px; font-size: 30px; margin: 0 auto; }
+.bubble { padding: 10px 14px; border-radius: 16px; overflow-wrap: anywhere; }
+.bubble.user { background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
+.bubble.bot { background: var(--panel); border: 1px solid var(--border); border-top-left-radius: 4px; }
+.bubble.error { border-color: var(--danger); color: var(--danger); }
+.bubble p { margin: 4px 0; } .bubble h3 { font-size: 15px; margin: 8px 0 4px; }
+.bubble ul, .bubble ol { margin: 4px 0; padding-left: 22px; } .bubble li { margin: 2px 0; }
+.bubble code { background: var(--bg); padding: 1px 5px; border-radius: 4px; font-size: 13px; }
+.bubble pre { background: var(--bg); padding: 10px; border-radius: 8px; overflow-x: auto; }
+.bubble pre code { background: none; padding: 0; }
+.bubble hr { border: 0; border-top: 1px solid var(--border); margin: 10px 0; }
+.md-table { overflow-x: auto; margin: 6px 0; }
+.md-table table { font-size: 13px; } .md-table th, .md-table td { padding: 5px 10px; }
+.msg-actions { margin-top: 4px; opacity: .6; } .msg:hover .msg-actions { opacity: 1; }
+.composer { display: flex; gap: 8px; align-items: flex-end; background: var(--panel); border: 1px solid var(--border);
+  border-radius: 16px; padding: 8px 8px 8px 14px; box-shadow: 0 2px 10px rgba(0,0,0,.05); }
+.composer:focus-within { border-color: var(--accent); }
+.composer textarea { flex: 1; border: 0; outline: 0; resize: none; background: transparent; color: var(--text);
+  font: inherit; padding: 8px 0; min-height: 0; height: 38px; max-height: 180px; width: auto; }
+.composer button { border-radius: 50%; width: 38px; height: 38px; padding: 0; flex: 0 0 38px; font-size: 16px; }
+.typing span { display: inline-block; width: 7px; height: 7px; margin: 0 2px; background: var(--muted); border-radius: 50%; animation: blink 1.2s infinite; }
 .typing span:nth-child(2) { animation-delay: .2s; } .typing span:nth-child(3) { animation-delay: .4s; }
 @keyframes blink { 0%, 80%, 100% { opacity: .2; } 40% { opacity: 1; } }
+@keyframes rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .msg, .typing span { animation: none; } .chat { scroll-behavior: auto; } }
+
+/* Time tracking */
+.timer-chip { background: var(--accent); color: #fff; border: 0; border-radius: 16px; font-variant-numeric: tabular-nums;
+  animation: pulse 2s infinite; }
+@keyframes pulse { 50% { box-shadow: 0 0 0 4px var(--accent-soft); } }
+.timer-card.running { border-color: var(--accent); }
+.timer-clock { font-size: 40px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: 1px; margin: 4px 0; }
+
+/* Split transactions */
+.split-box { border: 1px dashed var(--border); border-radius: 8px; padding: 8px; margin-bottom: 8px; }
+
+/* "Why did profit change?" bars: they grow left (hurt) or right (helped)
+   from a center line. Arrows and words say the same thing as the color. */
+.explain { margin: 0; padding-left: 20px; } .explain li { margin: 4px 0; }
+.dv { display: flex; flex-direction: column; gap: 8px; }
+.dv-row { display: grid; grid-template-columns: minmax(110px, 1.1fr) 1fr 1fr minmax(150px, auto); gap: 0; align-items: center; }
+.dv-name { padding-right: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dv-left { display: flex; justify-content: flex-end; border-right: 1px solid var(--muted); height: 18px; align-items: center; }
+.dv-right { display: flex; height: 18px; align-items: center; }
+.dv-bar { display: block; height: 10px; min-width: 2px; }
+.dv-bar.helped { background: var(--income); border-radius: 0 4px 4px 0; }
+.dv-bar.hurt { background: var(--expense); border-radius: 4px 0 0 4px; }
+.dv-val { padding-left: 12px; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dv-legend { display: grid; grid-template-columns: minmax(110px, 1.1fr) 1fr 1fr minmax(150px, auto); margin: 6px 0 8px; }
+.dv-legend span:first-child { grid-column: 2; text-align: right; padding-right: 8px; }
+.dv-legend span:last-child { grid-column: 3; padding-left: 8px; }
 
 /* Payment dialog */
 dialog { border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); color: var(--text); padding: 20px 22px; width: 340px; }
@@ -130,12 +192,15 @@ dialog.search { width: 560px; max-width: 94vw; padding: 12px; margin-top: 12vh; 
   .brand { display: flex; justify-content: space-between; align-items: center; margin: 0; }
   #menuToggle { display: inline-block; font-size: 18px; }
   /* everything below the logo is hidden until the menu is opened */
-  .sidebar > :not(.brand) { display: none; }
+  .sidebar > :not(.brand):not(.timer-chip) { display: none; }
   body.menu-open .sidebar > :not(.brand):not(.hidden) { display: flex; }
   body.menu-open .sidebar { max-height: 100vh; overflow-y: auto; }
   main { padding: 16px 12px; }
   .grid { grid-template-columns: 1fr 1fr; }
   .card { overflow-x: auto; }                     /* wide tables scroll sideways inside their card */
+  .chat-page { height: calc(100vh - 90px); }
+  .msg-body { max-width: 88%; }
+  .dv-row, .dv-legend { grid-template-columns: 90px 1fr 1fr auto; font-size: 12px; }
   dialog { max-width: 94vw; }
 }
 
