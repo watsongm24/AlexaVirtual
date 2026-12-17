@@ -156,3 +156,97 @@ def test_password_protects_everything(web, monkeypatch):
 
     client.get("/logout")
     assert client.get("/api/companies").status_code == 401
+
+
+def test_share_link_works_without_login_and_can_be_revoked(web, monkeypatch):
+    app_module, client, cid, acc = web
+    cust = client.post(f"/api/{cid}/customers", json={"name": "Client <b>"}).get_json()["id"]
+    inv = client.post(f"/api/{cid}/invoices", json={
+        "customer_id": cust, "issue_date": "2026-02-01", "due_date": "2026-03-01",
+        "items": [{"description": "Logo", "unit_price": "250"}]}).get_json()["id"]
+    url = client.post(f"/api/{cid}/invoices/{inv}/share").get_json()["url"]
+    path = url[url.index("/i/"):]
+
+    # Turn the password on: the app is locked, but the shared link still opens
+    monkeypatch.setattr(app_module, "PASSWORD", "secret")
+    stranger = app_module.app.test_client()
+    assert stranger.get(f"/api/{cid}/invoices").status_code == 401
+    r = stranger.get(path)
+    assert r.status_code == 200 and "INV-1001" in r.get_data(as_text=True)
+    assert "Client &lt;b&gt;" in r.get_data(as_text=True)                # escaped
+    assert r.headers["Referrer-Policy"] == "no-referrer"
+    assert stranger.get("/i/not-a-real-token-at-all-123456").status_code == 404
+
+    monkeypatch.setattr(app_module, "PASSWORD", None)
+    client.delete(f"/api/{cid}/invoices/{inv}/share")
+    assert stranger.get(path).status_code == 404
+
+
+def test_receipt_scan_with_fake_claude(web, monkeypatch):
+    app_module, client, cid, acc = web
+    # AI off -> a clear message, not a crash
+    monkeypatch.setattr(app_module.ai, "available", lambda: False)
+    r = client.post(f"/api/{cid}/receipts/scan", data={"file": (io.BytesIO(b"x"), "r.png")},
+                    content_type="multipart/form-data")
+    assert r.status_code == 400 and "AI is off" in r.get_json()["error"]
+
+    # AI on: stand in for Claude and check what we send and how we read the answer
+    sent = {}
+    def fake_create(**kwargs):
+        sent.update(kwargs)
+        return ('{"vendor": "Staples", "date": "2026-03-02", "total": "23.45", "tax": "1.45", '
+                f'"description": "Printer paper", "account_id": {acc["6300"]}}}')
+    monkeypatch.setattr(app_module.ai, "available", lambda: True)
+    monkeypatch.setattr(app_module.ai, "_create", fake_create)
+    r = client.post(f"/api/{cid}/receipts/scan", data={"file": (io.BytesIO(b"\x89PNG..."), "r.png")},
+                    content_type="multipart/form-data")
+    data = r.get_json()
+    assert data["vendor"] == "Staples" and data["account_id"] == acc["6300"]
+    block = sent["messages"][0]["content"][0]
+    assert block["type"] == "image" and block["source"]["media_type"] == "image/png"
+
+    # PDFs go as a document block; an account id we didn't offer is dropped
+    monkeypatch.setattr(app_module.ai, "_create", lambda **k: (sent.update(k), '{"vendor": "A", "date": "", '
+                        '"total": "1", "tax": "0", "description": "x", "account_id": 99999}')[1])
+    r = client.post(f"/api/{cid}/receipts/scan", data={"file": (io.BytesIO(b"%PDF"), "r.pdf")},
+                    content_type="multipart/form-data")
+    assert r.get_json()["account_id"] is None
+    assert sent["messages"][0]["content"][0]["type"] == "document"
+
+    # HEIC can be attached but not scanned
+    r = client.post(f"/api/{cid}/receipts/scan", data={"file": (io.BytesIO(b"x"), "r.heic")},
+                    content_type="multipart/form-data")
+    assert r.status_code == 400 and "JPEG" in r.get_json()["error"]
+
+
+def test_forecast_and_insights_endpoints(web):
+    _, client, cid, _ = web
+    fc = client.get(f"/api/{cid}/forecast?days=30").get_json()
+    assert len(fc["series"]) == 31
+    assert len(client.get(f"/api/{cid}/forecast?days=99999").get_json()["series"]) == 366   # capped
+    assert isinstance(client.get(f"/api/{cid}/insights").get_json(), list)
+
+
+def test_parallel_requests_dont_collide(web):
+    """The browser loads several things at once. Before requests took turns
+    on the shared SQLite connection, this failed with 'bad parameter or
+    other API misuse'."""
+    import threading
+    app_module, _, cid, acc = web
+    for n in range(30):
+        app_module.ledger.simple_entry(cid, "2026-03-01", f"Coffee {n}", -500, acc["1000"], acc["6200"])
+    failures = []
+
+    def worker():
+        client = app_module.app.test_client()       # one client per thread, like browser tabs
+        for path in ("/dashboard", "/insights", "/forecast", "/transactions", "/reports/pnl") * 4:
+            r = client.get(f"/api/{cid}{path}")
+            if r.status_code != 200:
+                failures.append((path, r.status_code))
+
+    threads = [threading.Thread(target=worker) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert failures == []

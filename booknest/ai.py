@@ -124,3 +124,63 @@ def ask(question, context):
             "content": f"<books>\n{json.dumps(context)}\n</books>\n\nQuestion: {question}",
         }],
     )
+
+
+# Claude can read these file types. (iPhone HEIC photos are not among them:
+# the browser's photo picker can usually convert them to JPEG on upload.)
+RECEIPT_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp", "application/pdf"}
+
+
+def scan_receipt(data: bytes, media_type: str, accounts):
+    """Read a receipt photo or PDF and suggest how to record it.
+
+    accounts: expense accounts to choose from, [{"id", "name"}, ...]
+    returns:  {"vendor", "date", "total", "tax", "description", "account_id"}
+              total/tax are strings like "12.34"; date is YYYY-MM-DD or "".
+    Nothing is saved here: the browser shows the result in a form so a
+    person checks it before it goes into the books.
+    """
+    if not available():
+        raise RuntimeError("AI is not configured")
+    if media_type not in RECEIPT_TYPES:
+        raise ValueError("Claude can read JPEG, PNG, GIF, WebP and PDF receipts")
+    import base64
+    b64 = base64.standard_b64encode(data).decode("ascii")
+    # Images and PDFs use different content block types
+    if media_type == "application/pdf":
+        file_block = {"type": "document", "source": {"type": "base64", "media_type": media_type, "data": b64}}
+    else:
+        file_block = {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": b64}}
+    account_list = "\n".join(f"{a['id']}: {a['name']}" for a in accounts)
+    text = _create(
+        max_tokens=4000,
+        output_config={
+            "effort": "low",
+            "format": {"type": "json_schema", "schema": {
+                "type": "object",
+                "properties": {
+                    "vendor": {"type": "string"},
+                    "date": {"type": "string", "description": "YYYY-MM-DD, or empty if not printed"},
+                    "total": {"type": "string", "description": "Amount paid, digits and a dot, e.g. 12.34"},
+                    "tax": {"type": "string", "description": "Sales tax included in the total, or 0"},
+                    "description": {"type": "string", "description": "A few words on what was bought"},
+                    "account_id": {"type": "integer"},
+                },
+                "required": ["vendor", "date", "total", "tax", "description", "account_id"],
+                "additionalProperties": False,
+            }},
+        },
+        messages=[{"role": "user", "content": [
+            file_block,   # the file goes BEFORE the instructions
+            {"type": "text", "text": (
+                "This is a purchase receipt for a small business. Read it and fill in the fields. "
+                "Use the final amount paid (after discounts, including tax and tip) as the total. "
+                "Pick the best expense account for what was bought from this list:\n" + account_list
+            )},
+        ]}],
+    )
+    result = json.loads(text)
+    # Never trust an id blindly: it must be one of the accounts we offered
+    if result["account_id"] not in {a["id"] for a in accounts}:
+        result["account_id"] = None
+    return result

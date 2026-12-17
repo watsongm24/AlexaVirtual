@@ -109,7 +109,7 @@ function markdown(text) {
 const views = {
   // ---------------------------------------------------------------- dashboard
   async dashboard() {
-    const d = await api(cap("/dashboard"));
+    const [d, ins, fc] = await Promise.all([api(cap("/dashboard")), api(cap("/insights")), api(cap("/forecast?days=90"))]);
     const max = Math.max(1, ...d.months.flatMap((m) => [m.income, m.expenses]));
     return `
       <h1>Dashboard</h1>
@@ -119,6 +119,21 @@ const views = {
         ${stat("You owe vendors", d.payable)}
         ${stat("Net income (YTD)", d.ytd_net)}
       </div>
+      <div class="two">
+        <div class="card"><h2>Insights <span class="small muted">found in your numbers</span></h2>
+          ${ins.length ? `<ul class="insights">${ins.slice(0, 6).map(insightItem).join("")}</ul>`
+            : `<p class="muted">Nothing unusual. Insights appear as your books fill up.</p>`}</div>
+        <div class="card"><h2>Where the money goes <span class="small muted">this year</span></h2>
+          ${spendBars(d.top_expenses)}</div>
+      </div>
+      <div class="card link-card" onclick="go('forecast')" title="Open the cash forecast">
+        <h2>Cash in 90 days <span class="small muted">if nothing new happens</span></h2>
+        <div class="row" style="align-items:baseline">
+          <div class="stat"><div class="value ${fc.ending_cash < 0 ? "neg" : ""}">${money(fc.ending_cash)}</div></div>
+          <div class="small muted">Lowest point ${money(fc.low.balance)} on ${esc(fc.low.date)}
+            ${fc.first_negative ? `<br><span class="pill bad">⚠ could go below $0 on ${esc(fc.first_negative)}</span>` : ""}</div>
+          <button class="small ghost" style="flex:0 0 auto">See forecast →</button>
+        </div></div>
       ${d.low_stock.length ? `<div class="card">📦 <strong>Running low:</strong>
         ${d.low_stock.map((i) => `${esc(i.name)} (${i.qty_on_hand} left)`).join(", ")}
         <button class="small" onclick="go('products')">Restock</button></div>` : ""}
@@ -168,6 +183,24 @@ const views = {
           <button>Import</button>
         </form>
       </div>
+
+      <form class="card" id="receiptForm">
+        <h2>📷 Snap a receipt <span class="small muted">${state.ai ? "Claude reads it and fills in the form. Check it, then save." : "Attach the photo and fill in the details."}</span></h2>
+        <div class="two" style="margin:0">
+          <div>
+            <input type="file" id="receiptFile" accept="image/*,.pdf" capture="environment" style="width:100%;margin-bottom:8px">
+            <div id="receiptPreview" class="receipt-preview muted small">No receipt chosen yet.</div>
+          </div>
+          <div>
+            <div class="row"><input type="date" name="date" id="rDate" value="${today()}" required>
+              <input name="amount" id="rTotal" placeholder="Total paid" required></div>
+            <input name="description" id="rDesc" placeholder="Vendor and what you bought" style="width:100%;margin-bottom:8px" required>
+            <div class="row"><select name="bank_account_id" title="Paid from">${accountOptions(BANKS)}</select>
+              <select name="category_account_id" id="rCat">${accountOptions(CATEGORIES)}</select></div>
+            <button>Save expense with receipt</button>
+          </div>
+        </div>
+      </form>
 
       <form class="card" id="journalForm">
         <h2>Journal entry <span class="small muted">for anything else: transfers, corrections, depreciation…</span></h2>
@@ -222,7 +255,8 @@ const views = {
 
   // ------------------------------------------------------------------ invoices
   async invoices() {
-    const [customers, invoices, creditNotes] = await Promise.all([api(cap("/customers")), api(cap("/invoices")), api(cap("/credit-notes"))]);
+    const [customers, invoices, creditNotes, habits] = await Promise.all([api(cap("/customers")), api(cap("/invoices")),
+      api(cap("/credit-notes")), api(cap("/customers/habits"))]);
     state.items = await api(cap("/items"));
     return `
       <h1>Invoices &amp; customers</h1>
@@ -242,7 +276,9 @@ const views = {
         <div class="card">
           <h2>Customers</h2>
           <form id="customerForm" class="row"><input name="name" placeholder="Name" required><input name="email" placeholder="Email"><button>Add</button></form>
-          <table>${customers.map((c) => `<tr><td>${esc(c.name)}<div class="small muted">${esc(c.email)}</div></td><td class="num">${money(c.balance)}</td>
+          <table>${customers.map((c) => `<tr><td>${esc(c.name)}<div class="small muted">${esc(c.email)}</div>
+            ${habits[c.id] ? `<div class="small ${habits[c.id].days_late >= 7 ? "neg" : "muted"}" title="Average over ${habits[c.id].invoices} paid invoice(s)">
+              pays in ~${habits[c.id].days_to_pay} days${habits[c.id].days_late > 0 ? ` (${habits[c.id].days_late} late)` : " ✓ on time"}</div>` : ""}</td><td class="num">${money(c.balance)}</td>
             <td><a class="small" href="/statement/${state.company}/${c.id}" target="_blank" title="Printable statement of account">Statement</a></td></tr>`).join("")}</table>
         </div>
       </div>
@@ -256,6 +292,8 @@ const views = {
           <td style="white-space:nowrap">${i.balance_due > 0 ? `<button class="small" data-pay="invoice" data-id="${i.id}" data-due="${i.balance_due}" data-label="${esc(i.number)}">Receive payment</button>
             <button class="small ghost" data-pay="credit" data-id="${i.id}" data-due="${i.balance_due}" data-label="${esc(i.number)}" title="Refund, discount or returned goods">Credit</button>` : ""}
             ${i.overdue && i.customer_email ? `<a class="small" href="${reminderLink(i)}" title="Opens a reminder email in your mail app">✉ Remind</a>` : ""}
+            <button class="small ghost" data-share="${i.id}" data-label="${esc(i.number)}" title="${i.share_token ? "Shared: click to copy the link again" : "Make a link your customer can open"}">🔗${i.share_token ? " Shared" : ""}</button>
+            ${i.share_token ? `<button class="small ghost" data-unshare="${i.id}" title="Turn the link off">✕ link</button>` : ""}
             ${i.status !== "void" && !i.paid && !i.credited ? `<button class="small ghost" data-void="${i.id}" data-label="${esc(i.number)}" title="Cancel an invoice sent by mistake">Void</button>` : ""}</td></tr>`).join("")}
       </table></div>
       ${creditNotes.length ? `<div class="card"><h2>Credit notes</h2><table>
@@ -552,6 +590,41 @@ const views = {
       </table></div>`;
   },
 
+  // ----------------------------------------------------------- cash forecast
+  async forecast() {
+    const days = state.fcDays || 90;
+    const fc = await api(cap(`/forecast?days=${days}`));
+    state.forecast = fc;                       // the chart's hover reads this
+    const KIND = { invoice: "Customer payment", bill: "Bill", recurring: "Recurring" };
+    return `
+      <h1>Cash forecast</h1>
+      <p class="muted">Your bank balance, day by day, from what's already on the books: unpaid invoices
+        (on the day each customer usually pays), unpaid bills, and recurring items. New sales aren't included,
+        so this is the "if nothing new happens" line.</p>
+      <div class="row" style="margin-bottom:12px">
+        ${[30, 60, 90, 180].map((n) => `<button class="small ${n === days ? "" : "ghost"}" data-fc-days="${n}" style="flex:0 0 auto">${n} days</button>`).join("")}
+      </div>
+      <div class="grid">
+        ${stat("Cash today", fc.starting_cash)}
+        ${stat("Expected in", fc.money_in)}
+        ${stat("Expected out", -fc.money_out)}
+        ${stat(`Cash in ${days} days`, fc.ending_cash, fc.first_negative ? `Below $0 from ${fc.first_negative}` : "")}
+      </div>
+      <div class="card"><h2>Projected bank balance</h2>
+        <div class="chart-wrap">${forecastChart(fc)}<div class="tip hidden" id="fcTip" role="status"></div></div>
+        <details class="small"><summary>Show as a table</summary>
+          <table><tr><th>Week starting</th><th class="num">Balance</th></tr>
+          ${fc.series.filter((p, i) => i % 7 === 0).map((p) => `<tr><td>${esc(p.date)}</td><td class="num">${money(p.balance)}</td></tr>`).join("")}
+          </table></details>
+      </div>
+      <div class="card"><h2>What's coming</h2><table>
+        <tr><th>Expected</th><th>What</th><th>Type</th><th class="num">Amount</th></tr>
+        ${fc.events.map((e) => `<tr><td>${esc(e.date)}</td><td>${esc(e.label)}</td><td class="small muted">${KIND[e.kind] || ""}</td>
+          <td class="num ${e.amount < 0 ? "neg" : "pos"}">${money(e.amount)}</td></tr>`).join("")
+          || `<tr><td colspan="4" class="muted">Nothing scheduled. Add invoices, bills or recurring items to see them here.</td></tr>`}
+      </table></div>`;
+  },
+
   // ------------------------------------------------------------------- mileage
   async mileage() {
     const year = state.mileageYear || new Date().getFullYear();
@@ -729,6 +802,141 @@ function agingTable(title, a) {
     <tr class="total"><td>Total</td>${cols.map((c) => `<td class="num">${money(a.totals[c])}</td>`).join("")}<td class="num">${money(a.totals.total)}</td></tr>
   </table></div>`;
 }
+// One insight line: an icon AND a word carry the level, never color alone
+const LEVEL = { warn: ["⚠", "Heads up"], info: ["💡", "Good to know"], good: ["✓", "Nice"] };
+function insightItem(i) {
+  const [icon, word] = LEVEL[i.level];
+  return `<li class="insight ${i.level}"><span class="ico" aria-hidden="true">${icon}</span>
+    <div><strong>${esc(i.title)}</strong><span class="sr-only"> (${word})</span><div class="small muted">${esc(i.detail)}</div></div></li>`;
+}
+
+// Horizontal bars: the top 6 expense accounts plus "Everything else".
+// One hue (the values are magnitudes of the same kind of thing), thin bars,
+// the amount written beside every bar so nothing depends on reading length.
+function spendBars(list) {
+  if (!list.length) return `<p class="muted">No expenses yet this year.</p>`;
+  const top = list.slice(0, 6);
+  const rest = list.slice(6).reduce((sum, e) => sum + e.amount, 0);
+  if (rest) top.push({ name: "Everything else", amount: rest });
+  const total = list.reduce((sum, e) => sum + e.amount, 0);
+  const max = Math.max(...top.map((e) => e.amount));
+  return `<div class="hbars">${top.map((e) => `
+    <div class="hbar" title="${esc(e.name)}: ${money(e.amount)} (${Math.round(e.amount * 100 / total)}% of spending)">
+      <span class="hb-label">${esc(e.name)}</span>
+      <span class="hb-track"><span class="hb-fill" style="width:${Math.max(1, e.amount / max * 100)}%"></span></span>
+      <span class="hb-value">${money(e.amount)}</span></div>`).join("")}</div>`;
+}
+
+// The forecast as an inline SVG line chart. Drawn by hand (no library):
+// x = day number, y = balance. Hover (or arrow keys) moves a crosshair.
+const CH = { w: 760, h: 260, left: 70, right: 16, top: 16, bottom: 30 };
+function forecastChart(fc) {
+  const pts = fc.series;
+  const vals = pts.map((p) => p.balance);
+  let lo = Math.min(0, ...vals), hi = Math.max(0, ...vals);
+  if (hi === lo) hi = lo + 10000;
+  const pad = (hi - lo) * 0.08; lo -= lo < 0 ? pad : 0; hi += pad;
+  const X = (i) => CH.left + (i / (pts.length - 1)) * (CH.w - CH.left - CH.right);
+  const Y = (v) => CH.top + (hi - v) / (hi - lo) * (CH.h - CH.top - CH.bottom);
+  state.fcScale = { X, Y };
+  // "Nice" gridline values: 4 steps rounded to 1, 2 or 5 x a power of ten
+  const raw = (hi - lo) / 4, mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= raw);
+  const ticks = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) ticks.push(v);
+  const short = (c) => { const d = Math.abs(c) / 100; const t = d >= 1000 ? `$${(d / 1000).toFixed(d >= 10000 ? 0 : 1)}k` : `$${d.toFixed(0)}`; return c < 0 ? "-" + t : t; };
+  const line = pts.map((p, i) => `${i ? "L" : "M"}${X(i).toFixed(1)},${Y(p.balance).toFixed(1)}`).join("");
+  const area = `${line}L${X(pts.length - 1).toFixed(1)},${Y(lo)}L${X(0)},${Y(lo)}Z`;
+  const months = pts.map((p, i) => [p, i]).filter(([p, i]) => p.date.endsWith("-01") || i === 0);
+  const lowI = pts.findIndex((p) => p.date === fc.low.date);
+  const lowX = X(lowI), lowY = Y(fc.low.balance);
+  const labelLeft = lowX > CH.w - 200;   // keep the label inside the chart
+  return `<svg viewBox="0 0 ${CH.w} ${CH.h}" class="fc-chart" id="fcChart" tabindex="0" role="img"
+      aria-label="Projected bank balance over ${pts.length - 1} days, from ${money(fc.starting_cash)} to ${money(fc.ending_cash)}. Lowest ${money(fc.low.balance)} on ${fc.low.date}. Use left and right arrow keys to read each day.">
+    ${ticks.map((v) => `<line class="grid" x1="${CH.left}" x2="${CH.w - CH.right}" y1="${Y(v)}" y2="${Y(v)}"/>
+      <text class="axis" x="${CH.left - 8}" y="${Y(v) + 4}" text-anchor="end">${short(v)}</text>`).join("")}
+    ${months.map(([p, i]) => `<text class="axis" x="${X(i)}" y="${CH.h - 8}" text-anchor="${i === 0 ? "start" : "middle"}">${
+      new Date(p.date + "T00:00").toLocaleDateString(undefined, { month: "short", day: i === 0 ? "numeric" : undefined })}</text>`).join("")}
+    <path class="area" d="${area}"/>
+    <line class="zero" x1="${CH.left}" x2="${CH.w - CH.right}" y1="${Y(0)}" y2="${Y(0)}"/>
+    <text class="zero-label" x="${CH.w - CH.right}" y="${Y(0) - 5}" text-anchor="end">$0</text>
+    <path class="line" d="${line}"/>
+    <circle class="low" cx="${lowX}" cy="${lowY}" r="5"/>
+    <text class="low-label" x="${lowX + (labelLeft ? -10 : 10)}" y="${lowY + (lowY > CH.h - 60 ? -10 : 18)}" text-anchor="${labelLeft ? "end" : "start"}">Lowest ${money(fc.low.balance)}</text>
+    <line class="cross hidden" id="fcCross" y1="${CH.top}" y2="${CH.h - CH.bottom}"/>
+    <circle class="cross-dot hidden" id="fcDot" r="5"/>
+    <rect class="hit" x="${CH.left}" y="0" width="${CH.w - CH.left - CH.right}" height="${CH.h}"/>
+  </svg>`;
+}
+// Show the crosshair + tooltip for day i (from the mouse or the keyboard)
+function showForecastDay(i) {
+  const fc = state.forecast, svg = $("#fcChart");
+  if (!fc || !svg) return;
+  i = Math.max(0, Math.min(fc.series.length - 1, i));
+  state.fcIndex = i;
+  const p = fc.series[i], { X, Y } = state.fcScale;
+  const cross = $("#fcCross"), dot = $("#fcDot"), tip = $("#fcTip");
+  cross.setAttribute("x1", X(i)); cross.setAttribute("x2", X(i));
+  dot.setAttribute("cx", X(i)); dot.setAttribute("cy", Y(p.balance));
+  [cross, dot, tip].forEach((el) => el.classList.remove("hidden"));
+  // Tooltip text comes from data, so it is set with textContent (never innerHTML)
+  tip.replaceChildren();
+  const strong = document.createElement("strong"); strong.textContent = money(p.balance);
+  const when = document.createElement("div"); when.className = "small muted";
+  when.textContent = new Date(p.date + "T00:00").toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+  tip.append(strong, when);
+  for (const e of fc.events.filter((ev) => ev.date === p.date)) {
+    const row = document.createElement("div"); row.className = "small";
+    row.textContent = `${money(e.amount)} · ${e.label}`;
+    tip.append(row);
+  }
+  // Position the tooltip next to the crosshair, flipping left near the right edge
+  const box = svg.getBoundingClientRect(), x = X(i) / CH.w * box.width;
+  tip.style.left = (x > box.width * 0.65 ? x - tip.offsetWidth - 12 : x + 12) + "px";
+}
+function hideForecastDay() { ["#fcCross", "#fcDot", "#fcTip"].forEach((s) => $(s)?.classList.add("hidden")); }
+document.addEventListener("pointermove", (e) => {
+  if (!e.target.closest?.("#fcChart")) return;
+  const box = $("#fcChart").getBoundingClientRect();
+  const x = (e.clientX - box.left) / box.width * CH.w;
+  const n = state.forecast.series.length - 1;
+  showForecastDay(Math.round((x - CH.left) / (CH.w - CH.left - CH.right) * n));
+});
+document.addEventListener("pointerout", (e) => { if (e.target.closest?.("#fcChart") && !e.relatedTarget?.closest?.("#fcChart")) hideForecastDay(); });
+document.addEventListener("keydown", (e) => {
+  if (document.activeElement?.id !== "fcChart") return;
+  const step = { ArrowRight: 1, ArrowLeft: -1, PageDown: 7, PageUp: -7 }[e.key];
+  if (step) { e.preventDefault(); showForecastDay((state.fcIndex ?? -1) + step); }
+});
+document.addEventListener("focusout", (e) => { if (e.target.id === "fcChart") hideForecastDay(); });
+
+// Receipt chosen: show a preview, and if AI is on, let Claude read it
+async function onReceiptChosen(file) {
+  const box = $("#receiptPreview");
+  if (!file) return;
+  box.replaceChildren();
+  if (file.type.startsWith("image/")) {
+    const img = document.createElement("img");
+    img.src = URL.createObjectURL(file); img.alt = "Receipt preview";
+    box.append(img);
+  } else box.textContent = `📄 ${file.name}`;
+  if (!state.ai) return;
+  const status = document.createElement("div");
+  status.className = "small muted scanning"; status.textContent = "✨ Claude is reading the receipt…";
+  box.append(status);
+  const fd = new FormData(); fd.append("file", file);
+  try {
+    const r = await api(cap("/receipts/scan"), { method: "POST", body: fd });
+    if (r.date) $("#rDate").value = r.date;
+    if (r.total) $("#rTotal").value = r.total;
+    $("#rDesc").value = [r.vendor, r.description].filter(Boolean).join(" - ");
+    if (r.account_id) $("#rCat").value = r.account_id;
+    status.textContent = `✨ Filled in from the receipt${r.tax && Number(r.tax) ? ` (includes $${r.tax} tax)` : ""}. Please check before saving.`;
+  } catch {
+    status.textContent = "Couldn't read it automatically. Please fill in the form.";
+  }
+}
+
 // A mailto: link that opens the user's own mail app with a polite reminder
 // already written. Nothing is sent until they press Send themselves.
 function reminderLink(inv) {
@@ -800,6 +1008,7 @@ function updateRecSummary() {
 document.addEventListener("input", () => { updateInvoiceTotals(); updateJournalDiff(); });
 document.addEventListener("change", (e) => {
   const t = e.target;
+  if (t.id === "receiptFile") onReceiptChosen(t.files[0]);
   if (t.classList.contains("itemSel")) {          // picked a product: fill in its details
     const o = t.selectedOptions[0], row = t.closest(".item");
     if (o.value) { row.querySelector(".d").value = o.dataset.desc; row.querySelector(".p").value = (o.dataset.price / 100).toFixed(2); }
@@ -825,6 +1034,18 @@ async function handleSubmit(e) {
   const post = (path, body) => api(cap(path), { method: "POST", body });
   switch (f.id) {
     case "quickForm": await post("/transactions", d); toast("Saved"); break;
+    case "receiptForm": {
+      // A receipt is money spent, so the amount is saved as negative
+      const amount = "-" + String(d.amount).replace(/^[-$\s]+/, "");
+      const r = await post("/transactions", { ...d, amount });
+      const file = $("#receiptFile").files[0];
+      if (file) {
+        const fd = new FormData(); fd.append("file", file);
+        await api(cap(`/transactions/${r.id}/attachments`), { method: "POST", body: fd });
+      }
+      toast(file ? "Expense saved with its receipt 📎" : "Expense saved");
+      break;
+    }
     case "customerForm": await post("/customers", d); break;
     case "vendorForm": await post("/vendors", { ...d, is_1099: !!d.is_1099 }); break;
     case "itemForm": await post("/items", { ...d, track_inventory: !!d.track_inventory }); toast("Saved"); break;
@@ -942,6 +1163,13 @@ async function handleClick(e) {
   if (t.dataset.register) { state.registerAccount = t.dataset.register; return go("register"); }
   if (t.dataset.pay) return openPayDialog(t.dataset);
   if (t.dataset.attach) return openFilesDialog(Number(t.dataset.attach));
+  if (t.dataset.fcDays) { state.fcDays = Number(t.dataset.fcDays); return render(); }
+  if (t.dataset.share) {
+    const { url } = await api(cap(`/invoices/${t.dataset.share}/share`), { method: "POST", body: {} });
+    try { await navigator.clipboard.writeText(url); toast(`Link to ${t.dataset.label} copied. Paste it into an email to your customer.`); }
+    catch { prompt(`Copy this link for ${t.dataset.label}:`, url); }   // clipboard blocked: show it instead
+    return render();
+  }
   if (t.dataset.stock) return openStockDialog(t.dataset);
   if (t.dataset.history) return openHistory(t.dataset.history, t.dataset.name);
   if (t.closest("#openSearch")) return openSearch();
@@ -985,6 +1213,9 @@ async function handleClick(e) {
   } else if (t.dataset.void && confirm(`Void ${t.dataset.label}? This reverses it in your books (the record is kept).`)) {
     await api(cap(`/invoices/${t.dataset.void}/void`), { method: "POST", body: {} });
     toast(`${t.dataset.label} voided`);
+  } else if (t.dataset.unshare && confirm("Turn this link off? Anyone who has it won't be able to open the invoice.")) {
+    await api(cap(`/invoices/${t.dataset.unshare}/share`), { method: "DELETE" });
+    toast("Link turned off");
   } else if (t.dataset.delTrip && confirm("Delete this trip?")) {
     await api(cap(`/mileage/${t.dataset.delTrip}`), { method: "DELETE" });
   } else if (t.dataset.del && confirm("Delete this transaction?")) {

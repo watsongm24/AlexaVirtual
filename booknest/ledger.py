@@ -19,6 +19,7 @@ import csv
 import io
 import json
 import re
+import secrets
 import sqlite3
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -342,6 +343,8 @@ MIGRATIONS = [
     ("invoice_items", "unit_cost", "INTEGER NOT NULL DEFAULT 0", None),
     # Cents per business mile for the mileage deduction
     ("companies", "mileage_rate", "INTEGER NOT NULL DEFAULT 70", None),
+    # Secret token for the customer's view-only invoice link (NULL = not shared)
+    ("invoices", "share_token", "TEXT", None),
 ]
 
 FREQUENCY_MONTHS = {"monthly": 1, "quarterly": 3, "yearly": 12}
@@ -1794,6 +1797,217 @@ class Ledger:
             lambda r: r["description"], lambda r: r["date"])
         return out
 
+    # ------------------------------------------------------- invoice share links
+    def share_invoice(self, company_id, invoice_id):
+        """Give an invoice a secret link the customer can open without logging
+        in. The token is 32 random characters (about 192 bits), so it can't be
+        guessed; sharing again returns the same link."""
+        inv = self._one("SELECT * FROM invoices WHERE id=? AND company_id=?", (invoice_id, company_id))
+        if not inv:
+            raise LedgerError("Invoice not found")
+        if inv["share_token"]:
+            return inv["share_token"]
+        token = secrets.token_urlsafe(24)
+        with self.db:
+            self.db.execute("UPDATE invoices SET share_token=? WHERE id=?", (token, invoice_id))
+            self._log(company_id, "share", f"{inv['number']} link created")
+        return token
+
+    def unshare_invoice(self, company_id, invoice_id):
+        """Turn the link off: the old URL stops working immediately."""
+        with self.db:
+            if not self.db.execute("UPDATE invoices SET share_token=NULL WHERE id=? AND company_id=?",
+                                   (invoice_id, company_id)).rowcount:
+                raise LedgerError("Invoice not found")
+
+    def invoice_by_token(self, token):
+        """The invoice for a share link, or None. Short or empty tokens never match."""
+        if not token or len(token) < 20:
+            return None
+        row = self._one("SELECT id, company_id FROM invoices WHERE share_token=?", (token,))
+        return self.get_invoice(row["company_id"], row["id"]) if row else None
+
+    # ----------------------------------------------------------- payment habits
+    def payment_habits(self, company_id):
+        """How quickly each customer really pays: {customer_id: {...}}.
+        Uses invoices that are fully paid; 'late' = days after the due date."""
+        rows = self._rows(
+            """SELECT i.customer_id, c.name, i.issue_date, i.due_date,
+                      (SELECT MAX(t.date) FROM transactions t
+                        WHERE t.invoice_id=i.id AND t.source='payment') AS paid_on
+                 FROM invoices i JOIN customers c ON c.id=i.customer_id
+                WHERE i.company_id=? AND i.status='paid' AND i.paid > 0""", (company_id,))
+        habits = {}
+        for r in rows:
+            if not r["paid_on"]:
+                continue
+            h = habits.setdefault(r["customer_id"], {"name": r["name"], "invoices": 0, "days_to_pay": 0, "days_late": 0})
+            h["invoices"] += 1
+            h["days_to_pay"] += (date.fromisoformat(r["paid_on"]) - date.fromisoformat(r["issue_date"])).days
+            h["days_late"] += (date.fromisoformat(r["paid_on"]) - date.fromisoformat(r["due_date"])).days
+        for h in habits.values():
+            h["days_to_pay"] = round(h["days_to_pay"] / h["invoices"])
+            h["days_late"] = round(h["days_late"] / h["invoices"])
+        return habits
+
+    # ------------------------------------------------------------ cash forecast
+    def _cash_ids(self, company_id):
+        return {a["id"] for a in self.list_accounts(company_id) if a["type"] == "asset" and a["code"] < "1200"}
+
+    def cash_forecast(self, company_id, days=90, today=None):
+        """Project the bank balance day by day for the next `days` days.
+
+        Starts from today's cash, then adds what we already KNOW is coming:
+          + open invoices, on the day each customer usually pays (their due date
+            plus how late they normally are; overdue ones within a week)
+          - unpaid bills, on their due dates
+          +/- recurring transactions and invoices that will be created
+        It can't know about sales you haven't made yet, so treat it as the
+        "if nothing new happens" line.
+        """
+        today = date.fromisoformat(today) if today else date.today()
+        end = today + timedelta(days=days)
+        cash_ids = self._cash_ids(company_id)
+        marks = ",".join("?" * len(cash_ids)) or "NULL"
+        start_cash = self._one(f"SELECT COALESCE(SUM(amount),0) AS s FROM lines WHERE account_id IN ({marks})",
+                               list(cash_ids))["s"]
+        habits = self.payment_habits(company_id)
+        events = []
+
+        def add(when, amount, label, kind):
+            when = max(when, today + timedelta(days=1)) if when <= today else when
+            if when <= end and amount:
+                events.append({"date": when.isoformat(), "amount": amount, "label": label, "kind": kind})
+
+        for inv in self.list_invoices(company_id):
+            if inv["balance_due"] <= 0:
+                continue
+            late = max(habits.get(inv["customer_id"], {}).get("days_late", 0), 0)
+            expected = date.fromisoformat(inv["due_date"]) + timedelta(days=late)
+            if expected <= today:                       # already overdue: assume within a week
+                expected = today + timedelta(days=7)
+            note = f" (usually {late} days late)" if late else ""
+            add(expected, inv["balance_due"], f"{inv['number']} from {inv['customer_name']}{note}", "invoice")
+        for bill in self.list_bills(company_id):
+            if bill["balance_due"] > 0:
+                add(date.fromisoformat(bill["due_date"]), -bill["balance_due"],
+                    f"Bill {bill['reference'] or ''} to {bill['vendor_name']}".replace("  ", " "), "bill")
+        for r in self.list_recurring(company_id):
+            if not r["active"]:
+                continue
+            t = r["template"] if isinstance(r["template"], dict) else json.loads(r["template"])
+            if r["kind"] == "transaction":
+                if int(t["bank_account_id"]) not in cash_ids:
+                    continue                            # e.g. charged to a credit card
+                amount, lag = int(t["amount"]), 0
+            else:
+                try:
+                    amount = self._price_items(company_id, t["items"], t.get("tax_rate", "0"))[5]
+                except (LedgerError, KeyError, InvalidOperation):
+                    continue
+                lag = int(t.get("due_days", 30))        # paid around its due date
+            n = r["runs_done"]
+            while True:
+                when = date.fromisoformat(nth_occurrence(r["start_date"], r["frequency"], n))
+                n += 1
+                if (r["end_date"] and when.isoformat() > r["end_date"]) or when + timedelta(days=lag) > end:
+                    break
+                if when + timedelta(days=lag) > today:
+                    add(when + timedelta(days=lag), amount, f"{r['name']} (recurring)", "recurring")
+                if n - r["runs_done"] > 400:            # safety stop for weekly schedules
+                    break
+
+        events.sort(key=lambda e: (e["date"], e["amount"]))
+        by_day = {}
+        for e in events:
+            by_day[e["date"]] = by_day.get(e["date"], 0) + e["amount"]
+        series, bal = [], start_cash
+        for i in range(days + 1):
+            d = (today + timedelta(days=i)).isoformat()
+            bal += by_day.get(d, 0)
+            series.append({"date": d, "balance": bal})
+        low = min(series, key=lambda p: p["balance"])
+        below = next((p["date"] for p in series if p["balance"] < 0), None)
+        return {"start": today.isoformat(), "days": days, "starting_cash": start_cash, "series": series,
+                "events": events, "low": low, "ending_cash": series[-1]["balance"], "first_negative": below,
+                "money_in": sum(e["amount"] for e in events if e["amount"] > 0),
+                "money_out": -sum(e["amount"] for e in events if e["amount"] < 0)}
+
+    # ----------------------------------------------------------------- insights
+    def insights(self, company_id, today=None):
+        """Things worth knowing, found by plain arithmetic (no AI needed).
+        Each insight: {level: good|info|warn, title, detail}."""
+        today = date.fromisoformat(today) if today else date.today()
+        out = []
+        iso = lambda d: d.isoformat()                                  # noqa: E731
+
+        # 1. Spending spikes: last 30 days vs. the average 30 days before that
+        recent = {r["id"]: r for r in self.profit_and_loss(company_id, iso(today - timedelta(days=29)), iso(today))["expenses"]}
+        before = {r["id"]: r["balance"] for r in self.profit_and_loss(
+            company_id, iso(today - timedelta(days=119)), iso(today - timedelta(days=30)))["expenses"]}
+        for acct_id, r in recent.items():
+            usual = before.get(acct_id, 0) / 3
+            if usual >= 5_000 and r["balance"] >= usual * 1.4 and r["balance"] - usual >= 5_000:
+                out.append({"level": "warn", "title": f"{r['name']} is up {round((r['balance'] / usual - 1) * 100)}%",
+                            "detail": f"${fmt(r['balance'])} in the last 30 days vs. about ${fmt(round(usual))} usually."})
+
+        # 2. Possible duplicate payments: same amount, similar text, within 3 days
+        spent = self._rows(
+            """SELECT t.id, t.date, t.description, l.amount FROM transactions t
+                 JOIN lines l ON l.transaction_id=t.id JOIN accounts a ON a.id=l.account_id
+                WHERE t.company_id=? AND a.type='expense' AND l.amount > 0 AND t.date >= ?
+                ORDER BY l.amount, t.date""", (company_id, iso(today - timedelta(days=90))))
+        word = lambda t: re.sub(r"[^a-z]", "", t.lower())[:6]          # noqa: E731
+        seen = set()
+        for a, b in zip(spent, spent[1:]):
+            if (a["amount"] == b["amount"] and a["id"] != b["id"] and word(a["description"]) == word(b["description"])
+                    and abs((date.fromisoformat(a["date"]) - date.fromisoformat(b["date"])).days) <= 3
+                    and (a["id"], b["id"]) not in seen):
+                seen.add((a["id"], b["id"]))
+                out.append({"level": "warn", "title": f"Possible double payment: {a['description']}",
+                            "detail": f"${fmt(a['amount'])} on {a['date']} and again on {b['date']}. Check your bank statement."})
+
+        # 3. Customers who pay late
+        for h in self.payment_habits(company_id).values():
+            if h["days_late"] >= 7:
+                out.append({"level": "info", "title": f"{h['name']} pays about {h['days_late']} days late",
+                            "detail": f"Average over {h['invoices']} paid invoice(s). Consider shorter terms or a reminder before the due date."})
+
+        # 4. Customer concentration over the last 12 months
+        sales = self._rows(
+            """SELECT c.name, SUM(i.subtotal) AS s FROM invoices i JOIN customers c ON c.id=i.customer_id
+                WHERE i.company_id=? AND i.status!='void' AND i.issue_date >= ? GROUP BY c.id ORDER BY s DESC""",
+            (company_id, iso(today - timedelta(days=365))))
+        total_sales = sum(r["s"] for r in sales)
+        if len(sales) >= 2 and total_sales and sales[0]["s"] / total_sales >= 0.5:
+            out.append({"level": "info", "title": f"{round(sales[0]['s'] * 100 / total_sales)}% of your invoiced sales come from {sales[0]['name']}",
+                        "detail": "Relying on one customer is risky. Losing them would hit hard."})
+
+        # 5. Profit margin this year
+        pnl = self.profit_and_loss(company_id, iso(date(today.year, 1, 1)), iso(today))
+        if pnl["total_income"] > 0:
+            margin = round(pnl["net_income"] * 100 / pnl["total_income"])
+            out.append({"level": "good" if margin >= 15 else "warn" if margin < 0 else "info",
+                        "title": f"Profit margin this year: {margin}%",
+                        "detail": f"You keep {margin} cents of every dollar of income after expenses."})
+
+        # 6. Runway: if you're losing money, how long the cash lasts
+        three = self.profit_and_loss(company_id, iso(today - timedelta(days=89)), iso(today))
+        monthly_net = three["net_income"] / 3
+        cash = sum(a["balance"] for a in self.list_accounts(company_id) if a["type"] == "asset" and a["code"] < "1200")
+        if monthly_net < 0 and cash > 0:
+            months = cash / -monthly_net
+            out.append({"level": "warn" if months < 6 else "info", "title": f"About {months:.1f} months of cash runway",
+                        "detail": f"You've lost about ${fmt(round(-monthly_net))} a month over the last 3 months."})
+
+        # 7. The forecast's low point
+        fc = self.cash_forecast(company_id, 90, iso(today))
+        if fc["first_negative"]:
+            out.append({"level": "warn", "title": f"Cash could run out around {fc['first_negative']}",
+                        "detail": "Based on unpaid bills and expected payments. See the cash forecast."})
+        order = {"warn": 0, "info": 1, "good": 2}
+        return sorted(out, key=lambda i: order[i["level"]])
+
     def dashboard(self, company_id):
         """Numbers for the home screen."""
         today = date.today()
@@ -1825,6 +2039,9 @@ class Ledger:
             "ytd_net": pnl["net_income"],
             "to_review": len(self.list_transactions(company_id, unreviewed_only=True)),
             "low_stock": [i for i in self.inventory_report(company_id)["rows"] if i["low"]],
+            # Biggest expense accounts this year (for the "where the money goes" bars)
+            "top_expenses": sorted(({"name": e["name"], "amount": e["balance"]} for e in pnl["expenses"]),
+                                   key=lambda e: -e["amount"]),
             "months": months,
         }
 

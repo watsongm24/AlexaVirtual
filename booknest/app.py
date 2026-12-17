@@ -22,11 +22,13 @@ import os
 import secrets
 import sqlite3
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 import zipfile
 from datetime import date
 
-from flask import (Flask, Response, jsonify, redirect, render_template, request, send_file,
+from flask import (Flask, Response, g, jsonify, redirect, render_template, request, send_file,
                    send_from_directory, session)
 
 import ai
@@ -52,6 +54,41 @@ MAX_FILE_BYTES = 10 * 1024 * 1024
 app.config["MAX_CONTENT_LENGTH"] = MAX_FILE_BYTES + 64 * 1024   # Flask rejects bigger requests
 
 
+# ------------------------------------------------------- one request at a time
+# Flask answers each browser request on its own thread, but all of them share
+# ONE SQLite connection. Two threads using it at the same moment corrupt each
+# other's queries ("bad parameter or other API misuse"). So every request takes
+# this lock first: requests take turns on the database. For a single-user app
+# that costs nothing you'd notice.
+_db_lock = threading.Lock()
+
+
+@app.before_request
+def lock_database():
+    _db_lock.acquire()
+    g.db_locked = True
+
+
+@app.teardown_request
+def unlock_database(exc=None):
+    # Runs after every request, even one that crashed, so the lock is never stuck
+    if g.pop("db_locked", False):
+        _db_lock.release()
+
+
+@contextmanager
+def database_unlocked():
+    """For slow work that doesn't touch the database (waiting for Claude):
+    let other requests run meanwhile, then take the lock back."""
+    _db_lock.release()
+    g.db_locked = False
+    try:
+        yield
+    finally:
+        _db_lock.acquire()
+        g.db_locked = True
+
+
 # ---------------------------------------------------------- optional password
 PASSWORD = os.environ.get("BOOKNEST_PASSWORD")
 app.secret_key = os.environ.get("BOOKNEST_SECRET") or secrets.token_hex(32)
@@ -63,7 +100,8 @@ app.config.update(SESSION_COOKIE_SAMESITE="Strict", SESSION_COOKIE_HTTPONLY=True
 @app.before_request
 def require_login():
     """When BOOKNEST_PASSWORD is set, every page except /login needs a login."""
-    if not PASSWORD or session.get("logged_in") or request.endpoint == "login":
+    # The login page and customers' shared-invoice links are open to everyone
+    if not PASSWORD or session.get("logged_in") or request.endpoint in ("login", "public_invoice"):
         return None
     if request.path.startswith("/api/"):
         return jsonify({"error": "Please log in"}), 401
@@ -79,7 +117,8 @@ def login():
         if PASSWORD and hmac.compare_digest(request.form.get("password", "").encode(), PASSWORD.encode()):
             session["logged_in"] = True
             return redirect("/")
-        time.sleep(1)               # slows down anyone guessing passwords
+        with database_unlocked():   # wait without blocking everyone else
+            time.sleep(1)           # slows down anyone guessing passwords
         error = "Wrong password"
     return render_template("login.html", error=error)
 
@@ -466,6 +505,71 @@ def void_invoice(cid, iid):
     return jsonify({"ok": True})
 
 
+@app.post("/api/<int:cid>/invoices/<int:iid>/share")
+def share_invoice(cid, iid):
+    token = ledger.share_invoice(cid, iid)
+    return jsonify({"url": request.host_url.rstrip("/") + f"/i/{token}"})
+
+
+@app.delete("/api/<int:cid>/invoices/<int:iid>/share")
+def unshare_invoice(cid, iid):
+    ledger.unshare_invoice(cid, iid)
+    return jsonify({"ok": True})
+
+
+@app.get("/i/<token>")
+def public_invoice(token):
+    """What the customer sees: the invoice only, no menus, no login."""
+    inv = ledger.invoice_by_token(token)
+    if not inv:
+        return "This invoice link is not valid (it may have been turned off).", 404
+    resp = Response(render_template("invoice.html", inv=inv, fmt=fmt, public=True))
+    # Keep the secret link out of other sites' logs, and out of search engines
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["X-Robots-Tag"] = "noindex"
+    return resp
+
+
+# ------------------------------------------------------- forecast & insights
+@app.get("/api/<int:cid>/forecast")
+def forecast(cid):
+    return jsonify(ledger.cash_forecast(cid, min(max(int(request.args.get("days") or 90), 7), 365)))
+
+
+@app.get("/api/<int:cid>/insights")
+def insights(cid):
+    return jsonify(ledger.insights(cid))
+
+
+@app.get("/api/<int:cid>/customers/habits")
+def habits(cid):
+    return jsonify(ledger.payment_habits(cid))
+
+
+# ------------------------------------------------------------- receipt scanner
+@app.post("/api/<int:cid>/receipts/scan")
+def scan_receipt(cid):
+    """Let Claude read a receipt. Returns a suggestion; nothing is saved."""
+    if not ai.available():
+        raise LedgerError("AI is off, so receipts can't be read automatically. Fill in the form by hand.")
+    f = request.files.get("file")
+    if not f or not f.filename:
+        raise LedgerError("Choose a receipt photo or PDF")
+    data = f.read()
+    if len(data) > 5 * 1024 * 1024:
+        raise LedgerError("Receipts can be at most 5 MB for scanning")
+    ext = os.path.splitext(f.filename)[1].lower()
+    expenses = [a for a in ledger.list_accounts(cid) if a["type"] == "expense"]
+    try:
+        with database_unlocked():          # Claude can take a few seconds
+            result = ai.scan_receipt(data, ALLOWED_FILES.get(ext, ""), expenses)
+        return jsonify(result)
+    except ValueError as e:
+        raise LedgerError(str(e))
+    except RuntimeError as e:
+        raise LedgerError(f"Couldn't read the receipt: {e}")
+
+
 @app.get("/api/<int:cid>/credit-notes")
 def credit_notes(cid):
     return jsonify(ledger.list_credit_notes(cid))
@@ -683,7 +787,8 @@ def ask(cid):
         "budget_vs_actual": ledger.budget_vs_actual(cid, start, end),
     }
     try:
-        answer = ai.ask(body()["question"], context)
+        with database_unlocked():
+            answer = ai.ask(body()["question"], context)
     except Exception as exc:
         return jsonify({"error": f"AI request failed: {exc}"}), 502
     return jsonify({"answer": answer})
