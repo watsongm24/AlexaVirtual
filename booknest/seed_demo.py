@@ -115,6 +115,21 @@ lg.split_entry(cid, d(8), "Costco run (supplies + team lunch)", -16_480, A("2000
 # the Invoices page shows which invoices would get one)
 lg.set_late_fee_settings(cid, "1.5", 0, 5)
 
+# A project (job costing): Acme's spring menu job. Its hours, the invoice for
+# them and a printing bill are tagged, so the Projects page shows its profit.
+menu = lg.create_project(cid, "Spring menu redesign", acme, 60_000)
+for t in lg.list_time(cid)["entries"]:
+    if t["customer_id"] == acme:
+        lg.tag_project(cid, "time", t["id"], menu)
+billed = next(i for i in lg.list_invoices(cid) if i["customer_id"] == acme and i["items"][0]["description"].endswith("Menu layout drafts"))
+lg.tag_project(cid, "invoice", billed["id"], menu)
+lg.tag_project(cid, "bill", next(b["id"] for b in lg.list_bills(cid) if b["reference"] == "PS-2231"), menu)
+
+# A purchase order waiting for delivery (not in the books until it's billed)
+lg.create_purchase_order(cid, printer, d(2), (date.today() + timedelta(days=9)).isoformat(),
+                         [{"description": "Menu card stock, 100 sheets", "quantity": 4, "unit_cost": "38.50"}],
+                         A("5000"), "Matte finish please", menu)
+
 # Reconcile checking through ~2 months ago, so the reconcile screen has history
 info = lg.reconcile_start(cid, A("1000"), d(60))
 lg.reconcile_finish(cid, A("1000"), d(60), info["beginning_balance"] + sum(l["amount"] for l in info["lines"]),

@@ -18,6 +18,7 @@ bills). All code here is original.
 - **Journal entries** for transfers and corrections, with a live debits = credits check
 - **Transaction search** by text, date range and account
 - **Invoices & customers**: products & services, **sales tax**, **partial payments**, a **printable invoice / PDF**, and overdue tracking
+- **Sales receipts**: tick “Paid on the spot” on the invoice form for a counter, market or card-reader sale. It's recorded as paid straight into the account you pick (no customer needed: it goes to “Walk-in customer”), with stock and sales tax handled like any invoice.
 - **Void invoices** sent by mistake: the entry is reversed, the history is kept
 - **Shareable invoice links** 🔗: one click copies a private link your customer can open without logging in. Turn it off any time and the link stops working.
 - **Customer portal** 🔗: one private link per customer showing all their invoices, credits and what they owe, made for phones. Turn it off any time.
@@ -28,8 +29,10 @@ bills). All code here is original.
 - **Customer statements**: a printable statement of account per customer (opening balance, activity, amount due)
 - **Time tracking** ⏱: a start/stop timer (it keeps running if you close the page, and shows in the sidebar) or hours typed in as `1.5` or `1:30`. **Bill these hours** turns a customer's unbilled time into an invoice, one line per entry. Voiding that invoice makes the hours billable again.
 - **Estimates (quotes)** that turn into invoices with one click
+- **Projects (job costing)** 📁: tag invoices, bills, expenses, purchase orders and hours to a job and see its income, costs, profit, margin, how much of the cost budget is used, and hours not invoiced yet. Pick the project on any form, or add entries you already recorded. Billing a project's hours puts the invoice on the project too.
 - **Progress billing**: invoice part of an estimate now (a 40% deposit, a milestone) and the rest later. The estimate shows a bar of how much is invoiced, and the invoices always add up to the estimate to the cent. Voiding one of them makes that part billable again.
 - **Bills & vendors**, with partial payments; flag contractors as **1099** vendors
+- **Purchase orders**: order from a vendor (a printable PO to send them), then turn it into a bill with one click when the goods arrive, with the real amount if it changed. POs aren't in your books until they're billed.
 - **What can I pay now?** 💸: open bills due in the next two weeks, oldest first, marked “safe to pay” while your bank balance stays above a cushion you choose. Tick and pay them all in one click.
 - **Inventory tracking** for physical products: receive stock, sell it on invoices (cost of goods sold is posted automatically at moving-average cost), stock counts that write off shrinkage, stock history, low-stock alerts, and an inventory value that ties to the balance sheet
 - **Mileage log**: record business trips and get the standard-mileage deduction per year, with a CSV export
@@ -42,6 +45,8 @@ bills). All code here is original.
 - **Reports**: Profit & Loss, Balance Sheet, **Cash Flow**, **Budget vs. Actual**, receivables & payables aging, Trial Balance, **Sales tax** (with a “record tax payment” button), **1099 contractors**, and a CSV export for your accountant
 - **Cash forecast** 📈: a day-by-day chart of your bank balance for the next 30–180 days, built from unpaid invoices (on the day each customer usually pays), unpaid bills and recurring items. Hover or use the arrow keys for any day; there is also a table view. New sales aren't included, so it is the "if nothing new happens" line.
 - **Why did profit change?** 📊: pick a month and see it next to the month before: a plain-English summary, the accounts that helped or hurt profit (biggest first, as bars and as a table) and which customers you invoiced more or less. The month in progress is compared “so far” with the same days of last month. Works without AI.
+- **Books health check** 🩺: a 0–100 score with a to-do list, biggest problems first: unreviewed imports, “Uncategorized” entries, accounts not reconciled in 45 days, $75+ expenses without a receipt, overdue invoices and bills, bank accounts below zero, possible double payments, last year not closed, old unbilled hours. Each item shows the points it costs and a Fix → button.
+- **Money calendar** 📅: a month view of money in and out. Past days show what really moved through your bank and cards; coming days show what's expected (invoices, bills, recurring items) plus estimated-tax due dates. Click a day for the details; there's also a table view.
 - **Insights** on the dashboard: spending spikes, possible double payments, customers who pay late, relying too much on one customer, profit margin, cash runway, and a warning if the forecast dips below $0
 - **Where the money goes**: your biggest expense categories this year as a bar list
 - **Quarterly taxes** 🧾: what to put aside from each quarter's profit (you choose the percent), the IRS due dates, a reminder on the dashboard 30 days ahead, and a place to record payments (kept out of your expenses). A savings guide, not a tax calculation.
@@ -50,6 +55,7 @@ bills). All code here is original.
 - **One-click backup**: a zip of the database plus all attached receipts
 - **Automatic daily backups** 🛟: a backup when the app starts and every 24 hours, the newest 30 kept, listed with download links in Settings
 - **Optional password** so other people on your network can't open your books
+- **Grouped menu**: Sales, Spending, Banking, and Planning & reports
 - **Search everything** with Ctrl+K (or `/`): customers, invoices, bills, products, accounts, transactions and pages
 - **Works on phones**: the sidebar folds into a ☰ menu
 - **Installable app** 📲: add BookNest to your phone's home screen or your computer's dock (Install in the browser's menu). It opens without a connection and shows a banner until you're back online. Only the app's own code is stored for offline use: your numbers always come live from the server.

@@ -84,6 +84,7 @@ const bankAccounts = () => state.accounts.filter((a) =>
   (a.type === "asset" && a.code < "1200") || (a.type === "liability" && a.code === "2000"));
 
 const statusPill = (doc) => doc.status === "void" ? `<span class="pill muted-pill">Void</span>`
+  : doc.kind === "receipt" ? `<span class="pill">Paid · sales receipt</span>`
   : doc.status === "paid" ? `<span class="pill">Paid</span>`
   : doc.overdue ? `<span class="pill bad">Overdue</span>`
   : doc.status === "partial" ? `<span class="pill warn">Partly paid</span>`
@@ -142,8 +143,8 @@ function markdown(text) {
 const views = {
   // ---------------------------------------------------------------- dashboard
   async dashboard() {
-    const [d, ins, fc, pc] = await Promise.all([api(cap("/dashboard")), api(cap("/insights")),
-      api(cap("/forecast?days=90")), api(cap("/profit-change"))]);
+    const [d, ins, fc, pc, hc] = await Promise.all([api(cap("/dashboard")), api(cap("/insights")),
+      api(cap("/forecast?days=90")), api(cap("/profit-change")), api(cap("/health"))]);
     const max = Math.max(1, ...d.months.flatMap((m) => [m.income, m.expenses]));
     return `
       <h1>Dashboard</h1>
@@ -178,6 +179,11 @@ const views = {
           <button class="small ghost" style="flex:0 0 auto">See forecast →</button>
         </div></div>
       </div>
+      <div class="card link-card health-teaser" onclick="go('health')" title="Open the books health check">
+        ${scoreRing(hc.score, 56)}
+        <div><strong>Books health: ${esc(hc.grade)}</strong>
+          <div class="small muted">${hc.to_fix ? `${hc.to_fix} thing(s) to tidy up, biggest first` : "Nothing to fix. Nice work!"}</div></div>
+        <button class="small ghost" style="flex:0 0 auto;margin-left:auto">Check →</button></div>
       ${d.low_stock.length ? `<div class="card">📦 <strong>Running low:</strong>
         ${d.low_stock.map((i) => `${esc(i.name)} (${i.qty_on_hand} left)`).join(", ")}
         <button class="small" onclick="go('products')">Restock</button></div>` : ""}
@@ -216,6 +222,7 @@ const views = {
             <select name="bank_account_id">${accountOptions(BANKS)}</select>
             <select name="category_account_id" id="qCategory">${accountOptions(CATEGORIES)}</select>
           </div>
+          ${projectSelect() ? `<div class="row">${projectSelect()}</div>` : ""}
           <!-- Split: one payment shared between several categories -->
           <div id="splitBox" class="split-box hidden">
             <div id="splitRows">${splitRow()}${splitRow()}</div>
@@ -336,8 +343,12 @@ const views = {
         <form class="card" id="invoiceForm">
           <h2>New invoice</h2>
           ${customers.length ? `
-          <div class="row"><select name="customer_id">${customers.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("")}</select></div>
-          <div class="row"><label class="small">Issued <input type="date" name="issue_date" value="${today()}"></label>
+          <div class="row"><select name="customer_id">${customers.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("")}</select>
+            ${projectSelect()}</div>
+          <!-- Paid now = a sales receipt: invoice + payment in one step -->
+          <div class="row paid-now"><label class="small"><input type="checkbox" name="paid_now" id="paidNow"> Paid on the spot (sales receipt)</label>
+            <select name="deposit_account_id" id="depositTo" class="hidden" disabled aria-label="Deposit to">${accountOptions(BANKS)}</select></div>
+          <div class="row" id="dueDates"><label class="small">Issued <input type="date" name="issue_date" value="${today()}"></label>
             <label class="small">Due <input type="date" name="due_date" value="${inDays(30)}"></label></div>
           <div id="items">${itemRow()}</div>
           <div class="row"><button type="button" class="ghost small" id="addItem" style="flex:0 0 auto">+ Line item</button>
@@ -477,6 +488,7 @@ const views = {
           <div class="row"><label class="small">Bill date <input type="date" name="bill_date" value="${today()}"></label>
             <label class="small">Due <input type="date" name="due_date" value="${inDays(30)}"></label></div>
           <div class="row"><input name="amount" placeholder="Amount" required><select name="account_id">${accountOptions(["expense", "asset"])}</select></div>
+          ${projectSelect() ? `<div class="row">${projectSelect()}</div>` : ""}
           <button>Save bill</button>` : `<p class="muted">Add a vendor first →</p>`}
         </form>
         <div class="card">
@@ -497,7 +509,181 @@ const views = {
       </table></div>`;
   },
 
-  // ----------------------------------------------------------------- estimates
+  // ----------------------------------------------------------------- projects
+  async projects() {
+    if (state.project) return views.project();
+    const [list, customers] = await Promise.all([api(cap("/projects")), api(cap("/customers"))]);
+    const pct = (n) => (n === null || n === undefined ? "–" : `${n}%`);
+    return `
+      <h1>Projects</h1>
+      <p class="muted">Tag invoices, bills, expenses and hours to a job and see whether it actually made money (job costing).</p>
+      <form class="card" id="projectForm">
+        <h2>New project</h2>
+        <div class="row"><input name="name" placeholder="Project name, e.g. Kitchen remodel" required>
+          <select name="customer_id"><option value="">No customer</option>${customers.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("")}</select>
+          <input name="budget" placeholder="Cost budget (optional)" inputmode="decimal" style="max-width:180px">
+          <button style="flex:0 0 auto">Create</button></div>
+      </form>
+      <div class="card"><table>
+        <tr><th>Project</th><th class="num">Income</th><th class="num">Costs</th><th class="num">Profit</th><th class="num">Margin</th><th>Budget used</th><th class="num">Unbilled</th></tr>
+        ${list.map((p) => `<tr class="clickable" data-project="${p.id}" tabindex="0">
+          <td><strong>${esc(p.name)}</strong> ${p.status === "done" ? `<span class="pill muted-pill">Done</span>` : ""}
+            <div class="small muted">${esc(p.customer || "")}</div></td>
+          <td class="num">${money(p.total_income)}</td><td class="num">${money(p.total_costs)}</td>
+          <td class="num ${p.profit < 0 ? "neg" : "pos"}">${p.profit < 0 ? "▼ " : p.profit > 0 ? "▲ " : ""}${money(p.profit)}</td>
+          <td class="num">${pct(p.margin)}</td>
+          <td>${p.budget_used === null ? `<span class="small muted">no budget</span>` : `<div class="progress ${p.budget_used > 100 ? "over" : ""}"><span style="width:${Math.min(100, p.budget_used)}%"></span></div>
+            <span class="small ${p.budget_used > 100 ? "neg" : "muted"}">${p.budget_used}% of ${money(p.budget)}${p.budget_used > 100 ? " ⚠ over" : ""}</span>`}</td>
+          <td class="num">${p.unbilled_amount ? money(p.unbilled_amount) : "–"}</td></tr>`).join("") ||
+          `<tr><td colspan="7" class="muted">No projects yet. Create one above, then pick it on invoices, bills, expenses and time.</td></tr>`}
+      </table></div>`;
+  },
+  async project() {
+    const [p, invs, bills, txns] = await Promise.all([api(cap(`/projects/${state.project}`)), api(cap("/invoices")),
+      api(cap("/bills")), api(cap("/transactions?limit=200"))]);
+    // Things that could be added: not on any project yet
+    // (for a customer's project, only that customer's invoices make sense)
+    const freeInv = invs.filter((i) => !i.project_id && i.status !== "void" && (!p.customer_id || i.customer_id === p.customer_id));
+    const freeBills = bills.filter((b) => !b.project_id);
+    const freeTx = txns.filter((t) => !t.project_id && !t.invoice_id && !t.bill_id && t.lines.some((l) => l.type === "expense"));
+    const bar = (rows, total) => rows.map((r) => `<tr><td>${esc(r.name)}</td><td class="num">${money(r.amount)}</td>
+      <td style="width:40%"><div class="progress"><span style="width:${total ? Math.round((r.amount / total) * 100) : 0}%"></span></div></td></tr>`).join("");
+    return `
+      <p><button class="ghost small" id="backToProjects">← All projects</button></p>
+      <h1>📁 ${esc(p.name)} ${p.status === "done" ? `<span class="pill muted-pill">Done</span>` : ""}</h1>
+      <p class="muted">${p.customer ? `For ${esc(p.customer)} · ` : ""}started ${esc(p.created_at)}</p>
+      <div class="grid">
+        ${stat("Income", p.total_income, "", "muted")}
+        ${stat("Costs", p.total_costs, p.budget ? `${p.budget_used}% of the ${money(p.budget)} budget` : "no budget set", p.budget_used > 100 ? "neg" : "muted")}
+        ${stat("Profit", p.profit, p.margin === null ? "" : `${p.margin}% margin`, p.profit < 0 ? "neg" : "pos")}
+        ${stat("Not invoiced yet", p.unbilled_amount, `${p.unbilled_hours} h of ${p.hours} h logged`, "muted")}
+      </div>
+      ${p.still_owed ? `<div class="card small">💬 The customer still owes <strong>${money(p.still_owed)}</strong> on this project's invoices.</div>` : ""}
+      <div class="two">
+        <div class="card"><h2>Income</h2><table>${bar(p.income, p.total_income) || `<tr><td class="muted">No income yet.</td></tr>`}</table></div>
+        <div class="card"><h2>Costs</h2><table>${bar(p.costs, p.total_costs) || `<tr><td class="muted">No costs yet.</td></tr>`}</table></div>
+      </div>
+      <div class="card"><h2>Entries</h2><table>
+        <tr><th>Date</th><th>Description</th><th class="num">Effect on profit</th></tr>
+        ${p.transactions.map((t) => `<tr><td>${esc(t.date)}</td><td>${esc(t.description)}</td>
+          <td class="num ${t.effect < 0 ? "neg" : "pos"}">${t.effect > 0 ? "+" : ""}${money(t.effect)}</td></tr>`).join("") ||
+          `<tr><td colspan="3" class="muted">Nothing tagged yet.</td></tr>`}
+      </table></div>
+      <div class="two">
+        <form class="card" id="projectAddForm"><h2>Add existing</h2>
+          <p class="small muted">Put an invoice, bill or expense you already recorded on this project.</p>
+          <div class="row"><select name="target"><option value="">Choose…</option>
+            ${freeInv.length ? `<optgroup label="Invoices">${freeInv.map((i) => `<option value="invoice:${i.id}">${esc(i.number)} · ${esc(i.customer_name)} · ${money(i.total)}</option>`).join("")}</optgroup>` : ""}
+            ${freeBills.length ? `<optgroup label="Bills">${freeBills.map((b) => `<option value="bill:${b.id}">${esc(b.vendor_name)} ${esc(b.reference)} · ${money(b.total)}</option>`).join("")}</optgroup>` : ""}
+            ${freeTx.length ? `<optgroup label="Expenses">${freeTx.slice(0, 60).map((t) => `<option value="transaction:${t.id}">${esc(t.date)} · ${esc(t.description)}</option>`).join("")}</optgroup>` : ""}
+          </select><button style="flex:0 0 auto">Add</button></div></form>
+        <form class="card" id="projectBudgetForm"><h2>Budget &amp; status</h2>
+          <div class="row"><label class="small">Cost budget <input name="budget" value="${(p.budget / 100).toFixed(2)}" style="max-width:120px"></label>
+            <button class="ghost" style="flex:0 0 auto">Save</button>
+            <button type="button" class="ghost" id="projectStatus" data-status="${p.status === "done" ? "active" : "done"}" style="flex:0 0 auto">
+              ${p.status === "done" ? "Reopen" : "✓ Mark done"}</button></div></form>
+      </div>`;
+  },
+
+  // ---------------------------------------------------------- purchase orders
+  async pos() {
+    const [vendors, pos] = await Promise.all([api(cap("/vendors")), api(cap("/purchase-orders"))]);
+    const pill = (po) => po.status === "billed" ? `<span class="pill">Billed</span>`
+      : po.status === "cancelled" ? `<span class="pill muted-pill">Cancelled</span>`
+      : po.late ? `<span class="pill bad">Late</span>` : `<span class="pill warn">Open</span>`;
+    return `
+      <h1>Purchase orders</h1>
+      <p class="muted">Order from a vendor before you're billed. A PO isn't in your books yet: when the goods and the bill arrive, one click turns it into a bill.</p>
+      <form class="card" id="poForm">
+        <h2>New purchase order</h2>
+        ${vendors.length ? `
+        <div class="row"><select name="vendor_id">${vendors.map((v) => `<option value="${v.id}">${esc(v.name)}</option>`).join("")}</select>
+          <label class="small">Ordered <input type="date" name="order_date" value="${today()}"></label>
+          <label class="small">Needed by <input type="date" name="expected_date" value="${inDays(14)}"></label></div>
+        <div id="poLines">${poRow()}</div>
+        <div class="row"><button type="button" class="ghost small" id="addPoLine" style="flex:0 0 auto">+ Line</button>
+          <select name="account_id" title="Category for the bill">${accountOptions(["expense", "asset"])}</select>${projectSelect()}</div>
+        <input name="note" placeholder="Note to the vendor (optional)" style="width:100%;margin-bottom:8px">
+        <button>Create purchase order</button>` : `<p class="muted">Add a vendor on the Bills page first.</p>`}
+      </form>
+      <div class="card"><table>
+        <tr><th>#</th><th>Vendor</th><th>Ordered</th><th>Needed by</th><th class="num">Total</th><th>Status</th><th></th></tr>
+        ${pos.map((po) => `<tr><td><a href="/po/${state.company}/${po.id}" target="_blank" rel="noopener">${esc(po.number)}</a></td>
+          <td>${esc(po.vendor_name)}<div class="small muted">${esc(po.items.map((i) => i.description).join(", "))}</div></td>
+          <td>${esc(po.order_date)}</td><td>${esc(po.expected_date)}</td><td class="num">${money(po.total)}</td><td>${pill(po)}</td>
+          <td style="white-space:nowrap">${po.status === "open" ? `
+            <input class="po-amt" data-po-amt="${po.id}" placeholder="${(po.total / 100).toFixed(2)}" aria-label="Bill amount if different" title="Bill amount if different" style="max-width:90px">
+            <button class="small" data-po-bill="${po.id}">→ Bill</button>
+            <button class="ghost small" data-po-cancel="${po.id}">Cancel</button>` : ""}</td></tr>`).join("") ||
+          `<tr><td colspan="7" class="muted">No purchase orders yet.</td></tr>`}
+      </table></div>`;
+  },
+
+  // ------------------------------------------------------------- books health
+  async health() {
+    const h = await api(cap("/health"));
+    return `
+      <h1>Books health check</h1>
+      <div class="card health-head">
+        ${scoreRing(h.score, 132)}
+        <div><h2 style="margin:0">${esc(h.grade)}</h2>
+          <p class="muted">${h.to_fix ? `Fix the items below, biggest first, and your score goes up. Each shows how many points it costs.` :
+            "Everything checks out. Your accountant will love you."}</p></div>
+      </div>
+      <div class="card"><ul class="checklist">
+        ${h.checks.map((c) => `<li class="${c.ok ? "ok" : "bad"}">
+          <span class="check-icon" aria-hidden="true">${c.ok ? "✓" : "!"}</span>
+          <div><strong>${esc(c.title)}</strong>${c.ok ? "" : `<div class="small muted">${esc(c.detail)}</div>`}</div>
+          ${c.ok ? `<span class="small muted">ok</span>` : `<span class="small neg">−${c.penalty} pts</span>
+            <button class="small" data-go="${esc(c.view)}">Fix →</button>`}</li>`).join("")}
+      </ul></div>`;
+  },
+
+  // ----------------------------------------------------------- money calendar
+  async calendar() {
+    const month = state.calMonth || today().slice(0, 7);
+    const c = await api(cap(`/calendar?month=${month}`));
+    const byDate = Object.fromEntries(c.days.map((d) => [d.date, d]));
+    const [y, m] = month.split("-").map(Number);
+    const shift = (n) => { const d = new Date(y, m - 1 + n, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`; };
+    const short = (cents) => { const v = Math.abs(cents) / 100; return v >= 1000 ? `$${(v / 1000).toFixed(1)}k` : `$${Math.round(v)}`; };
+    const cells = [];
+    for (let i = 0; i < c.first_weekday; i++) cells.push(`<div class="cal-cell empty" aria-hidden="true"></div>`);
+    for (let n = 1; n <= c.days_in_month; n++) {
+      const iso = `${month}-${String(n).padStart(2, "0")}`, d = byDate[iso];
+      const tax = d && d.items.some((i) => i.kind === "tax");
+      cells.push(`<button type="button" class="cal-cell ${iso === c.today ? "today" : ""} ${iso < c.today ? "past" : ""} ${state.calDay === iso ? "sel" : ""}"
+        data-cal-day="${iso}" aria-label="${iso}${d ? `: in ${money(d.in)}, out ${money(d.out)}` : ": nothing"}">
+        <span class="cal-n">${n}</span>
+        ${d && d.in ? `<span class="cal-in">▲ ${short(d.in)}</span>` : ""}
+        ${d && d.out ? `<span class="cal-out">▼ ${short(d.out)}</span>` : ""}
+        ${tax ? `<span class="cal-tax">🧾 tax</span>` : ""}</button>`);
+    }
+    const sel = state.calDay && byDate[state.calDay];
+    return `
+      <h1>Money calendar</h1>
+      <p class="muted">Past days show what really moved through your bank and cards; today onward shows what's expected (the same as the cash forecast).</p>
+      <form class="card row" id="calForm" style="align-items:center">
+        <button type="button" class="ghost" data-cal-month="${shift(-1)}" style="flex:0 0 auto" aria-label="Previous month">←</button>
+        <input type="month" name="month" value="${month}" style="max-width:180px" aria-label="Month">
+        <button type="button" class="ghost" data-cal-month="${shift(1)}" style="flex:0 0 auto" aria-label="Next month">→</button>
+        <span class="small" style="margin-left:auto"><span class="pos">▲ In ${money(c.total_in)}</span> · <span class="neg">▼ Out ${money(c.total_out)}</span></span>
+      </form>
+      <div class="card">
+        <div class="cal-grid cal-head" aria-hidden="true">${["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((w) => `<div>${w}</div>`).join("")}</div>
+        <div class="cal-grid">${cells.join("")}</div>
+      </div>
+      ${sel ? `<div class="card" id="calDetail"><h2>${esc(sel.date)} ${sel.date < c.today ? `<span class="small muted">actual</span>` : `<span class="small muted">expected</span>`}</h2>
+        <table>${sel.items.map((i) => `<tr><td>${esc(i.label)}</td>
+          <td class="num ${i.amount < 0 ? "neg" : i.amount > 0 ? "pos" : ""}">${i.amount ? money(i.amount) : ""}</td></tr>`).join("")}</table></div>` : ""}
+      <details class="card"><summary>Table view</summary><table>
+        <tr><th>Date</th><th class="num">In</th><th class="num">Out</th><th>What</th></tr>
+        ${c.days.map((d) => `<tr><td>${esc(d.date)}</td><td class="num">${d.in ? money(d.in) : ""}</td><td class="num">${d.out ? money(d.out) : ""}</td>
+          <td class="small">${d.items.map((i) => esc(i.label)).join("; ")}</td></tr>`).join("") || `<tr><td colspan="4" class="muted">Nothing this month.</td></tr>`}
+      </table></details>`;
+  },
+
+  // ---------------------------------------------------------------- estimates
   async estimates() {
     const [customers, ests] = await Promise.all([api(cap("/customers")), api(cap("/estimates"))]);
     state.items = await api(cap("/items"));
@@ -980,6 +1166,7 @@ const views = {
           <div class="row"><input name="hours" placeholder="Hours (1.5 or 1:30)" required>
             <input name="rate" placeholder="Rate / hour" value="${esc(rate)}"></div>
           <input name="description" placeholder="Description" style="width:100%;margin-bottom:8px">
+          ${projectSelect() ? `<div class="row">${projectSelect()}</div>` : ""}
           <button>Add time</button></form>
       </div>
       <div class="card"><h2>Ready to bill</h2><table>
@@ -1221,6 +1408,29 @@ function itemRow() {
     <input class="d" placeholder="Description" style="flex:2 1 140px">
     <input class="q" value="1" title="Quantity" style="flex:0 0 55px">
     <input class="p" placeholder="Price" style="flex:0 0 85px"></div>`;
+}
+// Optional "which project?" picker for create forms. Empty when there are no
+// active projects, so people who don't use projects never see it.
+function projectSelect(selected) {
+  const active = (state.projects || []).filter((p) => p.status === "active");
+  if (!active.length) return "";
+  return `<select name="project_id" title="Project (optional)" aria-label="Project"><option value="">No project</option>
+    ${active.map((p) => `<option value="${p.id}" ${p.id === selected ? "selected" : ""}>📁 ${esc(p.name)}</option>`).join("")}</select>`;
+}
+function poRow() {
+  return `<div class="row poLine"><input class="d" placeholder="What you're ordering" style="flex:2 1 160px">
+    <input class="q" value="1" title="Quantity" aria-label="Quantity" style="flex:0 0 60px">
+    <input class="p" placeholder="Unit cost" aria-label="Unit cost" style="flex:0 0 100px"></div>`;
+}
+// A score ring for the health check: an SVG circle whose stroke length shows the score
+function scoreRing(score, size = 120) {
+  const r = size / 2 - 8, c = 2 * Math.PI * r;
+  const tone = score >= 90 ? "var(--income)" : score >= 75 ? "var(--accent)" : score >= 50 ? "#c98a00" : "var(--expense)";
+  return `<svg class="ring" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="Score ${score} out of 100">
+    <circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke="var(--border)" stroke-width="8"/>
+    <circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke="${tone}" stroke-width="8" stroke-linecap="round"
+      stroke-dasharray="${(c * score) / 100} ${c}" transform="rotate(-90 ${size / 2} ${size / 2})"/>
+    <text x="50%" y="50%" text-anchor="middle" dominant-baseline="central" class="ring-text" style="font-size:${size / 4}px">${score}</text></svg>`;
 }
 function journalLine(accountId, debit = "", credit = "") {
   return `<div class="row jLine"><select class="ja">${accountOptions(null, accountId)}</select>
@@ -1467,6 +1677,12 @@ document.addEventListener("keydown", (e) => {
 document.addEventListener("change", (e) => {
   const t = e.target;
   if (t.id === "receiptFile") onReceiptChosen(t.files[0]);
+  if (t.id === "paidNow") {      // a sales receipt has no due date, but needs a deposit account
+    $("#depositTo").classList.toggle("hidden", !t.checked);
+    $("#depositTo").disabled = !t.checked;
+    $("#dueDates [name=due_date]").closest("label").classList.toggle("hidden", t.checked);
+    $("#invoiceForm button:not([type])").textContent = t.checked ? "Save sales receipt" : "Create invoice";
+  }
   if (t.classList.contains("itemSel")) {          // picked a product: fill in its details
     const o = t.selectedOptions[0], row = t.closest(".item");
     if (o.value) { row.querySelector(".d").value = o.dataset.desc; row.querySelector(".p").value = (o.dataset.price / 100).toFixed(2); }
@@ -1609,10 +1825,32 @@ async function handleSubmit(e) {
       break;
     }
     case "invoiceForm": {
-      await post("/invoices", { ...d, items: readItems($("#items")) });
-      toast("Invoice created");
+      if (d.paid_now) {
+        await post("/sales-receipts", { ...d, date: d.issue_date, items: readItems($("#items")) });
+        toast("Sales receipt saved: paid in full");
+      } else {
+        await post("/invoices", { ...d, items: readItems($("#items")) });
+        toast("Invoice created");
+      }
       break;
     }
+    case "projectForm": await post("/projects", d); toast("Project created"); break;
+    case "projectBudgetForm": await post(`/projects/${state.project}`, d); toast("Budget saved"); break;
+    case "projectAddForm": {
+      if (!d.target) return toast("Pick something to add", true);
+      const [kind, id] = d.target.split(":");
+      await post("/tag-project", { kind, id: Number(id), project_id: state.project });
+      toast("Added to the project");
+      break;
+    }
+    case "poForm": {
+      const items = [...document.querySelectorAll(".poLine")].map((r) => ({ description: r.querySelector(".d").value,
+        quantity: r.querySelector(".q").value, unit_cost: r.querySelector(".p").value }));
+      await post("/purchase-orders", { ...d, items });
+      toast("Purchase order created");
+      break;
+    }
+    case "calForm": state.calMonth = d.month; break;
     case "billPlanForm": {
       const ids = [...f.querySelectorAll("[name=bill]:checked")].map((x) => Number(x.value));
       if (!ids.length) return toast("Tick at least one bill", true);
@@ -1630,7 +1868,7 @@ async function handleSubmit(e) {
 async function handleClick(e) {
   const t = e.target;
   const navLink = t.closest("nav a");          // also works when the badge inside is clicked
-  if (navLink) return go(navLink.dataset.view);
+  if (navLink) { state.project = null; return go(navLink.dataset.view); }
   if (t.id === "addItem") { $("#items").insertAdjacentHTML("beforeend", itemRow()); return; }
   if (t.id === "addJLine") { $("#jLines").insertAdjacentHTML("beforeend", journalLine()); return; }
   if (t.id === "addELine") { $("#eLines").insertAdjacentHTML("beforeend", journalLine()); return; }
@@ -1645,6 +1883,30 @@ async function handleClick(e) {
   if (t.dataset.fcDays) { state.fcDays = Number(t.dataset.fcDays); return render(); }
   if (t.closest("#timerChip")) return go("time");
   if (t.dataset.suggest) return sendChat(t.dataset.suggest);
+  const projRow = t.closest("[data-project]");
+  if (projRow) { state.project = Number(projRow.dataset.project); return render(); }
+  if (t.id === "backToProjects") { state.project = null; return render(); }
+  if (t.id === "projectStatus") {
+    await api(cap(`/projects/${state.project}`), { method: "POST", body: { status: t.dataset.status } });
+    toast(t.dataset.status === "done" ? "Marked done" : "Reopened");
+    return render();
+  }
+  if (t.id === "addPoLine") { $("#poLines").insertAdjacentHTML("beforeend", poRow()); return; }
+  if (t.dataset.poBill) {
+    const amount = $(`[data-po-amt="${t.dataset.poBill}"]`).value.trim();
+    await api(cap(`/purchase-orders/${t.dataset.poBill}/bill`), { method: "POST", body: { amount } });
+    toast("Bill created from the purchase order");
+    return render();
+  }
+  if (t.dataset.poCancel) {
+    if (!confirm("Cancel this purchase order?")) return;
+    await api(cap(`/purchase-orders/${t.dataset.poCancel}/cancel`), { method: "POST", body: {} });
+    return render();
+  }
+  if (t.dataset.go) return go(t.dataset.go);
+  const calDay = t.closest("[data-cal-day]");
+  if (calDay) { state.calDay = state.calDay === calDay.dataset.calDay ? null : calDay.dataset.calDay; return render(); }
+  if (t.dataset.calMonth) { state.calMonth = t.dataset.calMonth; state.calDay = null; return render(); }
   if (t.dataset.transferOut) {
     await api(cap("/transfers/match"), { method: "POST", body: { out_id: Number(t.dataset.transferOut), in_id: Number(t.dataset.transferIn) } });
     toast("Matched as a transfer");
@@ -1927,6 +2189,11 @@ async function render() {
   const pending = await fetch(cap("/transactions?unreviewed=1")).then((r) => r.json()).catch(() => []);
   $("#reviewBadge").textContent = pending.length || "";
 }
+// Rows you can click (projects) also open with Enter/Space from the keyboard
+document.addEventListener("keydown", (e) => {
+  if ((e.key === "Enter" || e.key === " ") && e.target.matches("tr[data-project]")) { e.preventDefault(); e.target.click(); }
+});
+
 function go(view, draw = true) {
   state.view = view;
   document.body.classList.remove("menu-open");   // phones: hide the menu again
@@ -1937,7 +2204,9 @@ function go(view, draw = true) {
 window.go = go; // used by inline onclick handlers
 
 async function refreshAccounts() {
-  if (state.company) state.accounts = await fetch(cap("/accounts")).then((r) => r.json());
+  if (!state.company) return;
+  [state.accounts, state.projects] = await Promise.all([fetch(cap("/accounts")).then((r) => r.json()),
+    fetch(cap("/projects")).then((r) => r.json())]);
 }
 
 async function loadCompanies(selectId) {

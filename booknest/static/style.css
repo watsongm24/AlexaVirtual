@@ -271,3 +271,44 @@ a.button.ghost { color: var(--text); border: 1px solid var(--border); }
 .action-card dt { color: var(--muted); }
 .action-card dd { margin: 0; overflow-wrap: anywhere; }
 .action-card .row { margin: 4px 0 0; }
+
+/* --------------------------------------------------------------- batch 10 */
+/* Nav section headings: 26 pages are easier to scan in groups */
+.nav-group { font-size: 10px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted);
+  padding: 12px 10px 4px; font-weight: 600; }
+
+/* Clickable table rows (projects) */
+tr.clickable { cursor: pointer; }
+tr.clickable:hover td, tr.clickable:focus-visible td { background: var(--accent-soft); }
+tr.clickable:focus-visible { outline: 2px solid var(--accent); }
+.progress.over span { background: var(--expense); }
+
+/* Health score ring + checklist */
+.ring-text { fill: var(--text); font-weight: 700; }
+.health-head { display: flex; gap: 20px; align-items: center; }
+.health-teaser { display: flex; gap: 14px; align-items: center; }
+.checklist { list-style: none; margin: 0; padding: 0; }
+.checklist li { display: flex; gap: 12px; align-items: center; padding: 10px 4px; border-bottom: 1px solid var(--border); }
+.checklist li:last-child { border-bottom: 0; }
+.checklist li > div { flex: 1; }
+.check-icon { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; flex: 0 0 24px; }
+.checklist .ok .check-icon { background: var(--accent-soft); color: var(--accent); }
+.checklist .bad .check-icon { background: #f8e7c8; color: #8a5a00; }
+
+/* Money calendar: 7 columns, Monday first */
+.cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+.cal-head div { font-size: 11px; text-transform: uppercase; color: var(--muted); text-align: center; padding-bottom: 4px; }
+.cal-cell { min-height: 76px; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 6px;
+  background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; font-weight: 400;
+  font-size: 12px; text-align: left; }
+.cal-cell.empty { background: transparent; border: 0; }
+.cal-cell.past { opacity: .75; }
+.cal-cell.today { border: 2px solid var(--accent); }
+.cal-cell.sel { background: var(--accent-soft); }
+.cal-cell:hover { filter: none; border-color: var(--accent); }
+.cal-n { font-weight: 600; }
+.cal-in { color: var(--income); } .cal-out { color: var(--expense); } .cal-tax { color: var(--muted); }
+@media (max-width: 700px) {
+  .cal-cell { min-height: 54px; padding: 3px; font-size: 10px; }
+  .health-head { flex-direction: column; text-align: center; }
+}

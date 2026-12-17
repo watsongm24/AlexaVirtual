@@ -227,7 +227,14 @@ def create_transaction(cid):
     else:
         tid = ledger.simple_entry(cid, b["date"], b["description"], to_cents(b["amount"]),
                                   int(b["bank_account_id"]), int(b["category_account_id"]))
+    _tag(cid, "transaction", tid, b)
     return jsonify({"id": tid})
+
+
+def _tag(cid, kind, obj_id, b):
+    """Every create form can carry an optional project_id."""
+    if b.get("project_id"):
+        ledger.tag_project(cid, kind, obj_id, int(b["project_id"]))
 
 
 def journal_lines(raw):
@@ -304,6 +311,7 @@ def create_invoice(cid):
     b = body()
     inv = ledger.create_invoice(cid, int(b["customer_id"]), b["issue_date"], b["due_date"],
                                 b["items"], tax_rate=b.get("tax_rate") or "0")
+    _tag(cid, "invoice", inv, b)
     return jsonify({"id": inv})
 
 
@@ -343,6 +351,7 @@ def create_bill(cid):
     b = body()
     bid = ledger.create_bill(cid, int(b["vendor_id"]), b.get("reference", ""), b["bill_date"],
                              b["due_date"], to_cents(b["amount"]), int(b["account_id"]))
+    _tag(cid, "bill", bid, b)
     return jsonify({"id": bid})
 
 
@@ -875,6 +884,104 @@ def print_invoice(cid, iid):
     return render_template("invoice.html", inv=ledger.get_invoice(cid, iid), fmt=fmt)
 
 
+@app.get("/po/<int:cid>/<int:po_id>")
+def print_po(cid, po_id):
+    """Printable purchase order to send to the vendor."""
+    return render_template("po.html", po=ledger.get_purchase_order(cid, po_id), fmt=fmt)
+
+
+# --------------------------------------------------------------------- projects
+@app.get("/api/<int:cid>/projects")
+def projects(cid):
+    return jsonify(ledger.list_projects(cid))
+
+
+@app.post("/api/<int:cid>/projects")
+def create_project(cid):
+    b = body()
+    pid = ledger.create_project(cid, b.get("name"), int(b["customer_id"]) if b.get("customer_id") else None,
+                                optional_cents(b.get("budget")) or 0)
+    return jsonify({"id": pid})
+
+
+@app.get("/api/<int:cid>/projects/<int:pid>")
+def project(cid, pid):
+    return jsonify(ledger.project_report(cid, pid))
+
+
+@app.post("/api/<int:cid>/projects/<int:pid>")
+def update_project(cid, pid):
+    b = body()
+    ledger.update_project(cid, pid, status=b.get("status"),
+                          budget_cents=optional_cents(b["budget"]) if "budget" in b else None)
+    return jsonify({"ok": True})
+
+
+@app.post("/api/<int:cid>/tag-project")
+def tag_project(cid):
+    """{kind: invoice|bill|transaction|time, id, project_id (null to remove)}"""
+    b = body()
+    ledger.tag_project(cid, b["kind"], int(b["id"]), int(b["project_id"]) if b.get("project_id") else None)
+    return jsonify({"ok": True})
+
+
+# -------------------------------------------------------------- purchase orders
+@app.get("/api/<int:cid>/purchase-orders")
+def purchase_orders(cid):
+    return jsonify(ledger.list_purchase_orders(cid))
+
+
+@app.post("/api/<int:cid>/purchase-orders")
+def create_purchase_order(cid):
+    b = body()
+    po = ledger.create_purchase_order(cid, int(b["vendor_id"]), b["order_date"], b["expected_date"], b.get("items"),
+                                      int(b["account_id"]), b.get("note", ""),
+                                      int(b["project_id"]) if b.get("project_id") else None)
+    return jsonify({"id": po})
+
+
+@app.post("/api/<int:cid>/purchase-orders/<int:po_id>/bill")
+def bill_purchase_order(cid, po_id):
+    b = body()
+    today = date.today()
+    bill = ledger.bill_purchase_order(cid, po_id, b.get("bill_date") or today.isoformat(),
+                                      b.get("due_date") or date.fromordinal(today.toordinal() + 30).isoformat(),
+                                      optional_cents(b.get("amount")))
+    return jsonify({"id": bill})
+
+
+@app.post("/api/<int:cid>/purchase-orders/<int:po_id>/cancel")
+def cancel_purchase_order(cid, po_id):
+    ledger.cancel_purchase_order(cid, po_id)
+    return jsonify({"ok": True})
+
+
+# --------------------------------------------------------------- sales receipts
+@app.post("/api/<int:cid>/sales-receipts")
+def sales_receipt(cid):
+    b = body()
+    inv = ledger.create_sales_receipt(cid, b.get("date") or date.today().isoformat(), b.get("items"),
+                                      int(b["deposit_account_id"]),
+                                      int(b["customer_id"]) if b.get("customer_id") else None,
+                                      b.get("tax_rate") or "0",
+                                      int(b["project_id"]) if b.get("project_id") else None)
+    return jsonify({"id": inv})
+
+
+# ------------------------------------------------------- health check, calendar
+@app.get("/api/<int:cid>/health")
+def health(cid):
+    return jsonify(ledger.health_check(cid))
+
+
+@app.get("/api/<int:cid>/calendar")
+def money_calendar(cid):
+    month = request.args.get("month")
+    if month and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
+        return jsonify({"error": "Month must look like 2026-05"}), 400
+    return jsonify(ledger.money_calendar(cid, month))
+
+
 @app.get("/statement/<int:cid>/<int:cust_id>")
 def print_statement(cid, cust_id):
     """Printable customer statement: what they were billed, paid and still owe."""
@@ -1000,6 +1107,7 @@ def add_time(cid):
     b = body()
     eid = ledger.add_time(cid, int(b["customer_id"]), b["date"], b["hours"],
                           b.get("description", ""), to_cents(b.get("rate") or 0))
+    _tag(cid, "time", eid, b)
     return jsonify({"id": eid})
 
 
@@ -1178,6 +1286,9 @@ def ask(cid):
         "unbilled_time": ledger.list_time(cid)["unbilled"],
         "estimated_tax_this_year": ledger.estimated_tax(cid, date.today().year),
         "late_fees_waiting": ledger.late_fee_preview(cid),
+        "books_health": ledger.health_check(cid),
+        "projects": ledger.list_projects(cid),
+        "open_purchase_orders": [p for p in ledger.list_purchase_orders(cid) if p["status"] == "open"],
         # Ids the chat may use when it proposes an action (see ai.check_action)
         "choices": {
             "customers": [{"id": c["id"], "name": c["name"]} for c in ledger.list_customers(cid)],

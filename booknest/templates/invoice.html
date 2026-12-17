@@ -30,7 +30,7 @@
   {% if inv.status == 'paid' %}<div class="paid">✓ Paid in full. Thank you!</div>{% endif %}
   <header>
     <div>
-      <h1>INVOICE</h1>
+      <h1>{{ 'SALES RECEIPT' if inv.kind == 'receipt' else 'INVOICE' }}</h1>
       <div class="muted">{{ inv.number }}</div>
     </div>
     <div style="text-align:right">
@@ -40,10 +40,14 @@
   </header>
 
   <div style="display:flex; justify-content:space-between">
-    <div><div class="muted">Bill to</div><strong>{{ inv.customer.name }}</strong><br>{{ inv.customer.email or '' }}</div>
+    <div><div class="muted">{{ 'Sold to' if inv.kind == 'receipt' else 'Bill to' }}</div><strong>{{ inv.customer.name }}</strong><br>{{ inv.customer.email or '' }}</div>
     <div style="text-align:right">
+      {% if inv.kind == 'receipt' %}
+      <div><span class="muted">Date:</span> {{ inv.issue_date }}</div>
+      {% else %}
       <div><span class="muted">Issued:</span> {{ inv.issue_date }}</div>
       <div><span class="muted">Due:</span> {{ inv.due_date }}</div>
+      {% endif %}
     </div>
   </div>
 

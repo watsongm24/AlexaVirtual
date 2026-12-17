@@ -335,6 +335,36 @@ CREATE TABLE IF NOT EXISTS rules (
     keyword     TEXT NOT NULL,
     account_id  INTEGER NOT NULL REFERENCES accounts(id)
 );
+
+-- Projects (jobs): tag invoices, bills, expenses and hours to one, and see
+-- whether that job actually made money ("job costing").
+CREATE TABLE IF NOT EXISTS projects (
+    id          INTEGER PRIMARY KEY,
+    company_id  INTEGER NOT NULL REFERENCES companies(id),
+    customer_id INTEGER REFERENCES customers(id),
+    name        TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'active',  -- active | done
+    budget      INTEGER NOT NULL DEFAULT 0,      -- expected COSTS, cents (0 = no budget)
+    created_at  TEXT NOT NULL DEFAULT (date('now'))
+);
+
+-- Purchase orders: what you asked a vendor for. Like estimates, they are NOT
+-- in the books; the bill is, when the goods or work arrive.
+CREATE TABLE IF NOT EXISTS purchase_orders (
+    id            INTEGER PRIMARY KEY,
+    company_id    INTEGER NOT NULL REFERENCES companies(id),
+    vendor_id     INTEGER NOT NULL REFERENCES vendors(id),
+    number        TEXT NOT NULL,
+    order_date    TEXT NOT NULL,
+    expected_date TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'open',   -- open | billed | cancelled
+    account_id    INTEGER NOT NULL REFERENCES accounts(id),  -- where the bill will go
+    items_json    TEXT NOT NULL,
+    total         INTEGER NOT NULL,
+    note          TEXT NOT NULL DEFAULT '',
+    project_id    INTEGER REFERENCES projects(id),
+    bill_id       INTEGER REFERENCES bills(id)
+);
 """
 
 
@@ -379,6 +409,13 @@ MIGRATIONS = [
     ("invoice_items", "estimate_line", "INTEGER", None),
     # Bill-pay planner: cash to always keep in the bank (cents)
     ("companies", "cash_cushion", "INTEGER NOT NULL DEFAULT 100000", None),
+    # Projects: anything can be tagged to one
+    ("transactions", "project_id", "INTEGER REFERENCES projects(id)", None),
+    ("invoices", "project_id", "INTEGER REFERENCES projects(id)", None),
+    ("bills", "project_id", "INTEGER REFERENCES projects(id)", None),
+    ("time_entries", "project_id", "INTEGER REFERENCES projects(id)", None),
+    # Sales receipts are invoices paid on the spot: kind tells them apart
+    ("invoices", "kind", "TEXT NOT NULL DEFAULT 'invoice'", None),
 ]
 
 FREQUENCY_MONTHS = {"monthly": 1, "quarterly": 3, "yearly": 12}
@@ -2321,6 +2358,365 @@ class Ledger:
             self.pay_bill(company_id, int(bid), pay_date, from_account_id)
         return len(bill_ids)
 
+    # ================================================================ projects
+    def _project(self, company_id, project_id):
+        p = self._one("SELECT * FROM projects WHERE id=? AND company_id=?", (project_id, company_id))
+        if not p:
+            raise LedgerError("Project not found")
+        return p
+
+    def create_project(self, company_id, name, customer_id=None, budget_cents=0):
+        name = (name or "").strip()
+        if not name:
+            raise LedgerError("Give the project a name")
+        if customer_id and not self._one("SELECT id FROM customers WHERE id=? AND company_id=?", (customer_id, company_id)):
+            raise LedgerError("Customer not found")
+        if budget_cents < 0:
+            raise LedgerError("Budget can't be negative")
+        with self.db:
+            pid = self.db.execute("INSERT INTO projects (company_id, customer_id, name, budget) VALUES (?,?,?,?)",
+                                  (company_id, customer_id or None, name, budget_cents)).lastrowid
+            self._log(company_id, "project", f"Created project {name}")
+        return pid
+
+    def update_project(self, company_id, project_id, status=None, budget_cents=None):
+        self._project(company_id, project_id)
+        if status is not None and status not in ("active", "done"):
+            raise LedgerError("Status must be active or done")
+        if budget_cents is not None and budget_cents < 0:
+            raise LedgerError("Budget can't be negative")
+        with self.db:
+            if status is not None:
+                self.db.execute("UPDATE projects SET status=? WHERE id=?", (status, project_id))
+            if budget_cents is not None:
+                self.db.execute("UPDATE projects SET budget=? WHERE id=?", (budget_cents, project_id))
+
+    def tag_project(self, company_id, kind, obj_id, project_id):
+        """Put an invoice, bill, transaction or time entry on a project
+        (project_id=None takes it off).
+
+        For invoices and bills, every transaction they created (the posting,
+        payments, a void) is tagged too, so the project's numbers come
+        straight from the ledger lines and can never disagree with the books."""
+        if project_id is not None:
+            self._project(company_id, project_id)
+        table = {"invoice": "invoices", "bill": "bills", "transaction": "transactions", "time": "time_entries"}.get(kind)
+        if not table:
+            raise LedgerError("Unknown kind")
+        row = self._one(f"SELECT * FROM {table} WHERE id=? AND company_id=?", (obj_id, company_id))
+        if not row:
+            raise LedgerError(f"{kind.capitalize()} not found")
+        if kind == "transaction" and (row["invoice_id"] or row["bill_id"]):
+            raise LedgerError("This entry belongs to an invoice or bill. Put that on the project instead.")
+        with self.db:
+            self.db.execute(f"UPDATE {table} SET project_id=? WHERE id=?", (project_id, obj_id))
+            if kind == "invoice":
+                self.db.execute("UPDATE transactions SET project_id=? WHERE invoice_id=?", (project_id, obj_id))
+            if kind == "bill":
+                self.db.execute("UPDATE transactions SET project_id=? WHERE bill_id=?", (project_id, obj_id))
+
+    def project_report(self, company_id, project_id):
+        """Job costing: did this project make money?
+
+        income = credits to income accounts on the project's entries
+        costs  = debits to expense accounts (bills, expenses, cost of goods)
+        Unbilled hours are shown separately: money you've earned but not yet
+        invoiced, so they're not in income yet."""
+        p = self._project(company_id, project_id)
+        accounts = self._rows(
+            """SELECT a.id, a.code, a.name, a.type, SUM(l.amount) AS raw
+                 FROM lines l JOIN transactions t ON t.id=l.transaction_id JOIN accounts a ON a.id=l.account_id
+                WHERE t.project_id=? AND t.company_id=? AND a.type IN ('income','expense')
+                GROUP BY a.id ORDER BY a.code""", (project_id, company_id))
+        income = [{"name": a["name"], "amount": -a["raw"]} for a in accounts if a["type"] == "income" and a["raw"]]
+        costs = [{"name": a["name"], "amount": a["raw"]} for a in accounts if a["type"] == "expense" and a["raw"]]
+        total_income, total_costs = sum(a["amount"] for a in income), sum(a["amount"] for a in costs)
+        time = self._rows("SELECT * FROM time_entries WHERE project_id=? AND company_id=? AND started_at IS NULL",
+                          (project_id, company_id))
+        unbilled = [t for t in time if not t["invoice_id"]]
+        invoiced = self._one("""SELECT COALESCE(SUM(total - paid - credited),0) AS due FROM invoices
+                                 WHERE project_id=? AND status!='void'""", (project_id,))["due"]
+        txns = self._rows("""SELECT t.id, t.date, t.description, t.source,
+                                    (SELECT -SUM(l.amount)   -- credits to income (+), debits to expenses (-)
+                                       FROM lines l JOIN accounts a ON a.id=l.account_id
+                                      WHERE l.transaction_id=t.id AND a.type IN ('income','expense')) AS effect
+                               FROM transactions t WHERE t.project_id=? AND t.company_id=?
+                              ORDER BY t.date DESC, t.id DESC""", (project_id, company_id))
+        profit = total_income - total_costs
+        cust = self._one("SELECT name FROM customers WHERE id=?", (p["customer_id"],)) if p["customer_id"] else None
+        return {**p, "customer": cust["name"] if cust else None,
+                "income": income, "costs": costs, "total_income": total_income, "total_costs": total_costs,
+                "profit": profit,
+                "margin": round(profit * 100 / total_income, 1) if total_income else None,
+                "budget_used": round(total_costs * 100 / p["budget"], 1) if p["budget"] else None,
+                "hours": round(sum(t["minutes"] for t in time) / 60, 2),
+                "unbilled_hours": round(sum(t["minutes"] for t in unbilled) / 60, 2),
+                "unbilled_amount": sum(_time_amount(t["minutes"], t["rate"]) for t in unbilled),
+                "still_owed": invoiced,
+                # Only entries that changed profit (payments just move money around)
+                "transactions": [t for t in txns if t["effect"]]}
+
+    def list_projects(self, company_id):
+        """Every project with its headline numbers, active ones first."""
+        out = []
+        for p in self._rows("SELECT id FROM projects WHERE company_id=? ORDER BY status='done', name", (company_id,)):
+            r = self.project_report(company_id, p["id"])
+            r.pop("transactions")
+            out.append(r)
+        return out
+
+    # ========================================================= purchase orders
+    def create_purchase_order(self, company_id, vendor_id, order_date, expected_date, items, account_id,
+                              note="", project_id=None):
+        """items: [{description, quantity, unit_cost}] (unit_cost in dollars text)."""
+        if not self._one("SELECT id FROM vendors WHERE id=? AND company_id=?", (vendor_id, company_id)):
+            raise LedgerError("Vendor not found")
+        self._check_account(company_id, account_id)
+        if project_id:
+            self._project(company_id, project_id)
+        date.fromisoformat(order_date)
+        date.fromisoformat(expected_date)
+        clean = []
+        for it in items or []:
+            desc = (it.get("description") or "").strip()
+            if not desc and not it.get("unit_cost"):
+                continue                              # an empty row in the form
+            qty = Decimal(str(it.get("quantity") or 1))
+            if qty <= 0:
+                raise LedgerError("Quantity must be positive")
+            cost = to_cents(it.get("unit_cost") or "0")
+            if cost <= 0:
+                raise LedgerError("Each line needs a cost")
+            amount = int((qty * cost).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            clean.append({"description": desc or "Item", "quantity": str(qty), "unit_cost": cost, "amount": amount})
+        if not clean:
+            raise LedgerError("Add at least one line")
+        count = self._one("SELECT COUNT(*) AS n FROM purchase_orders WHERE company_id=?", (company_id,))["n"]
+        number = f"PO-{1001 + count}"
+        with self.db:
+            po = self.db.execute(
+                """INSERT INTO purchase_orders (company_id, vendor_id, number, order_date, expected_date, account_id,
+                                                items_json, total, note, project_id) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (company_id, vendor_id, number, order_date, expected_date, account_id, json.dumps(clean),
+                 sum(c["amount"] for c in clean), (note or "").strip(), project_id or None)).lastrowid
+            self._log(company_id, "po", f"{number} created")
+        return po
+
+    def list_purchase_orders(self, company_id):
+        rows = self._rows("""SELECT p.*, v.name AS vendor_name, a.name AS account_name, b.reference AS bill_reference
+                               FROM purchase_orders p JOIN vendors v ON v.id=p.vendor_id
+                               JOIN accounts a ON a.id=p.account_id LEFT JOIN bills b ON b.id=p.bill_id
+                              WHERE p.company_id=? ORDER BY p.order_date DESC, p.id DESC""", (company_id,))
+        today = date.today().isoformat()
+        for r in rows:
+            r["items"] = json.loads(r.pop("items_json"))
+            r["late"] = r["status"] == "open" and r["expected_date"] < today
+        return rows
+
+    def get_purchase_order(self, company_id, po_id):
+        po = next((p for p in self.list_purchase_orders(company_id) if p["id"] == po_id), None)
+        if not po:
+            raise LedgerError("Purchase order not found")
+        po["vendor"] = self._one("SELECT * FROM vendors WHERE id=?", (po["vendor_id"],))
+        po["company"] = self._one("SELECT * FROM companies WHERE id=?", (company_id,))
+        return po
+
+    def cancel_purchase_order(self, company_id, po_id):
+        po = self.get_purchase_order(company_id, po_id)
+        if po["status"] != "open":
+            raise LedgerError(f"This purchase order is already {po['status']}")
+        with self.db:
+            self.db.execute("UPDATE purchase_orders SET status='cancelled' WHERE id=?", (po_id,))
+            self._log(company_id, "po", f"{po['number']} cancelled")
+
+    def bill_purchase_order(self, company_id, po_id, bill_date, due_date, amount_cents=None):
+        """The goods arrived with the vendor's bill: turn the PO into a bill.
+        amount_cents lets you enter the bill's real total if it differs
+        (shipping, a price change); default is the PO total."""
+        po = self.get_purchase_order(company_id, po_id)
+        if po["status"] != "open":
+            raise LedgerError(f"This purchase order is already {po['status']}")
+        bill = self.create_bill(company_id, po["vendor_id"], po["number"], bill_date, due_date,
+                                amount_cents or po["total"], po["account_id"])
+        if po["project_id"]:
+            self.tag_project(company_id, "bill", bill, po["project_id"])
+        with self.db:
+            self.db.execute("UPDATE purchase_orders SET status='billed', bill_id=? WHERE id=?", (bill, po_id))
+            self._log(company_id, "po", f"{po['number']} billed")
+        return bill
+
+    # =========================================================== sales receipts
+    def create_sales_receipt(self, company_id, sale_date, items, deposit_account_id, customer_id=None,
+                             tax_rate="0", project_id=None):
+        """A sale paid on the spot (market stall, counter, card reader).
+
+        It's an invoice and its payment in one go, so stock, sales tax and
+        reports all work exactly like invoices:
+            Debit  Checking         (the money is already in)
+            Credit Sales / Income   (+ Sales Tax Payable)
+        No customer? It goes to a "Walk-in customer"."""
+        if not customer_id:
+            walk_in = self._one("SELECT id FROM customers WHERE company_id=? AND name='Walk-in customer'", (company_id,))
+            customer_id = walk_in["id"] if walk_in else self.create_customer(company_id, "Walk-in customer")
+        self._check_account(company_id, deposit_account_id)
+        inv = self.create_invoice(company_id, customer_id, sale_date, sale_date, items, tax_rate, income_account_code="4000")
+        with self.db:
+            self.db.execute("UPDATE invoices SET kind='receipt' WHERE id=?", (inv,))
+        self.pay_invoice(company_id, inv, sale_date, deposit_account_id)
+        if project_id:
+            self.tag_project(company_id, "invoice", inv, project_id)
+        return inv
+
+    # ============================================================ books health
+    def health_check(self, company_id, today=None):
+        """A 0-100 score for how tidy the books are, with a to-do list.
+
+        Each check costs points when it fails (up to its weight), so fixing
+        the biggest problems first moves the score most. It's plain
+        arithmetic, no AI: the same books always get the same score."""
+        today = today or date.today()
+        iso = today.isoformat()
+        checks = []
+
+        def check(key, weight, bad, title, detail, view, per=None):
+            count = bad if isinstance(bad, int) else int(bool(bad))
+            penalty = min(weight, count * per) if per else (weight if count else 0)
+            checks.append({"key": key, "ok": count == 0, "weight": weight, "penalty": penalty,
+                           "title": title, "detail": detail, "view": view, "count": count})
+
+        n = self._one("SELECT COUNT(*) AS n FROM transactions WHERE company_id=? AND reviewed=0", (company_id,))["n"]
+        check("review", 15, n, "Review queue is empty" if not n else f"{n} imported transaction(s) to review",
+              "Unchecked entries may be in the wrong category, so reports can be off.", "review", per=3)
+
+        unc = self._one("""SELECT COUNT(DISTINCT t.id) AS n FROM transactions t JOIN lines l ON l.transaction_id=t.id
+                             JOIN accounts a ON a.id=l.account_id
+                            WHERE t.company_id=? AND t.reviewed=1 AND a.code IN ('6900','4999')""", (company_id,))["n"]
+        check("uncategorized", 10, unc, "Nothing filed as Uncategorized" if not unc else f"{unc} entr(ies) filed as Uncategorized",
+              "Your accountant will ask what these were. Give each a real category.", "transactions", per=2)
+
+        stale = []
+        for a in self.list_accounts(company_id):
+            if not ((a["type"] == "asset" and a["code"] < "1200") or (a["type"] == "liability" and a["code"] < "2100")):
+                continue
+            used = self._one("""SELECT COUNT(*) AS n FROM lines l JOIN transactions t ON t.id=l.transaction_id
+                                 WHERE l.account_id=? AND t.date >= ?""",
+                             (a["id"], (today - timedelta(days=90)).isoformat()))["n"]
+            last = self._one("SELECT MAX(statement_date) AS d FROM reconciliations WHERE account_id=?", (a["id"],))["d"]
+            if used and (not last or last < (today - timedelta(days=45)).isoformat()):
+                stale.append(f"{a['name']} ({'never' if not last else 'last ' + last})")
+        check("reconcile", 15, len(stale), "Bank and card accounts are reconciled" if not stale
+              else "Reconcile " + ", ".join(stale),
+              "Reconciling monthly proves your books match the bank and catches missing or doubled entries.",
+              "reconcile", per=8)
+
+        missing = self._one("""SELECT COUNT(DISTINCT t.id) AS n FROM transactions t JOIN lines l ON l.transaction_id=t.id
+                                 JOIN accounts a ON a.id=l.account_id
+                                WHERE t.company_id=? AND a.type='expense' AND l.amount >= 7500 AND t.date >= ?
+                                  AND t.source NOT IN ('void','invoice','inventory')
+                                  AND NOT EXISTS (SELECT 1 FROM attachments x WHERE x.transaction_id=t.id)""",
+                            (company_id, (today - timedelta(days=90)).isoformat()))["n"]
+        check("receipts", 10, missing, "Receipts attached for expenses of $75+" if not missing
+              else f"{missing} expense(s) of $75 or more without a receipt (last 90 days)",
+              "The IRS expects receipts for business expenses of $75 or more. Snap a photo and attach it.",
+              "transactions", per=2)
+
+        invs = [i for i in self.list_invoices(company_id) if i["overdue"]]
+        check("overdue_invoices", 15, len(invs), "No overdue invoices" if not invs else
+              f"{len(invs)} overdue invoice(s), {usd(sum(i['balance_due'] for i in invs))} owed to you",
+              "Send a reminder, or add a late fee. Money owed to you isn't money in the bank.", "invoices", per=5)
+
+        bills = [b for b in self.list_bills(company_id) if b["overdue"]]
+        check("overdue_bills", 10, len(bills), "No overdue bills" if not bills else
+              f"{len(bills)} overdue bill(s), {usd(sum(b['balance_due'] for b in bills))}",
+              "Paying late can cost fees and goodwill. The bill planner shows what's safe to pay.", "bills", per=5)
+
+        neg = [a["name"] for a in self.list_accounts(company_id)
+               if a["type"] == "asset" and a["code"] < "1200" and a["balance"] < 0]
+        check("negative_cash", 10, len(neg), "No bank account below zero" if not neg
+              else "Below zero: " + ", ".join(neg),
+              "A bank account can't really be negative: usually a deposit is missing or something was entered twice.",
+              "accounts", per=10)
+
+        dups = [i for i in self.insights(company_id, iso) if i["title"].startswith("Possible double payment")]
+        check("duplicates", 5, len(dups), "No possible double payments" if not dups
+              else f"{len(dups)} possible double payment(s)",
+              "Same amount, similar description, a few days apart. Check one isn't a mistake.", "dashboard", per=5)
+
+        lock = self.get_lock_date(company_id)
+        last_year_end = date(today.year - 1, 12, 31).isoformat()
+        need_close = today >= date(today.year, 4, 15) and (not lock or lock < last_year_end) and self._one(
+            "SELECT id FROM transactions WHERE company_id=? AND date <= ? LIMIT 1", (company_id, last_year_end))
+        closed_title = (f"Close the books for {today.year - 1}" if need_close
+                        else f"{today.year - 1} is closed" if lock and lock >= last_year_end
+                        else f"Nothing to close for {today.year - 1} yet")
+        check("closed", 5, need_close, closed_title,
+              "After filing taxes, close the year so nobody changes it by accident.", "settings")
+
+        old_time = self._one("""SELECT COUNT(*) AS n FROM time_entries WHERE company_id=? AND invoice_id IS NULL
+                                 AND started_at IS NULL AND date < ?""",
+                             (company_id, (today - timedelta(days=30)).isoformat()))["n"]
+        check("unbilled_time", 5, old_time, "No old unbilled hours" if not old_time
+              else f"{old_time} time entr(ies) older than 30 days not billed yet",
+              "Hours you haven't invoiced are money you'll never get.", "time", per=1)
+
+        score = max(0, 100 - sum(c["penalty"] for c in checks))
+        grade = ("Excellent" if score >= 90 else "Good" if score >= 75 else "Needs attention" if score >= 50
+                 else "Needs work")
+        # Worst problems first, then the things that are fine
+        checks.sort(key=lambda c: (c["ok"], -c["penalty"]))
+        return {"score": score, "grade": grade, "checks": checks,
+                "to_fix": sum(1 for c in checks if not c["ok"])}
+
+    # ========================================================== money calendar
+    def money_calendar(self, company_id, month=None, today=None):
+        """One month as a calendar of money in and out.
+
+        Past days show what actually moved through your bank and card
+        accounts; today and later show what the cash forecast expects
+        (invoices on the day each customer usually pays, bills on their due
+        dates, recurring items), plus estimated-tax due dates."""
+        today = today or date.today()
+        y, m = (int(x) for x in month.split("-")) if month else (today.year, today.month)
+        first = date(y, m, 1)
+        last = date(y, m, calendar.monthrange(y, m)[1])
+        if last > today + timedelta(days=366):
+            raise LedgerError("The calendar looks at most a year ahead")
+        days = {}
+
+        def day(d):
+            return days.setdefault(d, {"date": d, "in": 0, "out": 0, "items": []})
+
+        # Actual movements (before today)
+        cash = {a["id"] for a in self.list_accounts(company_id)
+                if (a["type"] == "asset" and a["code"] < "1200") or (a["type"] == "liability" and a["code"] < "2100")}
+        if cash and first < today:
+            marks = ",".join("?" * len(cash))
+            for r in self._rows(f"""SELECT t.date, t.description, SUM(l.amount) AS amt FROM lines l
+                                      JOIN transactions t ON t.id=l.transaction_id
+                                     WHERE t.company_id=? AND l.account_id IN ({marks}) AND t.date BETWEEN ? AND ?
+                                     GROUP BY t.id HAVING amt != 0 ORDER BY t.date, t.id""",
+                                (company_id, *cash, first.isoformat(), min(last, today - timedelta(days=1)).isoformat())):
+                d = day(r["date"])
+                d["in" if r["amt"] > 0 else "out"] += abs(r["amt"])
+                d["items"].append({"label": r["description"], "amount": r["amt"], "kind": "actual"})
+        # Expected (today and later)
+        if last >= today:
+            fc = self.cash_forecast(company_id, (last - today).days)
+            for e in fc["events"]:
+                if e["date"] >= first.isoformat():
+                    d = day(e["date"])
+                    d["in" if e["amount"] > 0 else "out"] += abs(e["amount"])
+                    d["items"].append({"label": e["label"], "amount": e["amount"], "kind": e["kind"]})
+        # Tax due dates (no amount: it's a reminder, not money that moves by itself)
+        for name, _, _, (dm, dd), next_year in self.TAX_QUARTERS:
+            for yr in (y - 1, y):
+                due = date(yr + next_year, dm, dd)
+                if first <= due <= last:
+                    day(due.isoformat())["items"].append({"label": f"{name} {yr} estimated tax due", "amount": 0, "kind": "tax"})
+        return {"month": f"{y:04d}-{m:02d}", "today": today.isoformat(), "first_weekday": first.weekday(),
+                "days_in_month": last.day, "days": sorted(days.values(), key=lambda d: d["date"]),
+                "total_in": sum(d["in"] for d in days.values()), "total_out": sum(d["out"] for d in days.values())}
+
     # ---------------------------------------------------------- customer portal
     def share_customer(self, company_id, customer_id):
         """One secret link per customer showing ALL their invoices and what
@@ -2595,6 +2991,10 @@ class Ledger:
         with self.db:
             self.db.executemany("UPDATE time_entries SET invoice_id=? WHERE id=?", [(inv_id, r["id"]) for r in rows])
             self._log(company_id, "time", f"Billed {len(rows)} time entries on invoice #{inv_id}")
+        # If all those hours belong to one project, so does the invoice
+        projects = {r["project_id"] for r in rows}
+        if len(projects) == 1 and None not in projects:
+            self.tag_project(company_id, "invoice", inv_id, projects.pop())
         return inv_id
 
     # -------------------------------------------------- why did profit change?

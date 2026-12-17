@@ -21,21 +21,30 @@
     <label class="small muted" for="company">Company</label>
     <select id="company"></select>
     <button class="ghost small" id="newCompany">+ New company</button>
+    <!-- Grouped like the work itself: selling, spending, banking, planning -->
     <nav id="nav">
       <a data-view="dashboard" class="active">Dashboard</a>
+      <a data-view="health">Books health</a>
+      <div class="nav-group">Sales</div>
+      <a data-view="invoices">Invoices &amp; customers</a>
+      <a data-view="estimates">Estimates</a>
+      <a data-view="time">Time tracking</a>
+      <a data-view="projects">Projects</a>
+      <a data-view="products">Products &amp; services</a>
+      <div class="nav-group">Spending</div>
+      <a data-view="bills">Bills &amp; vendors</a>
+      <a data-view="pos">Purchase orders</a>
+      <a data-view="mileage">Mileage</a>
+      <a data-view="recurring">Recurring</a>
+      <div class="nav-group">Banking</div>
       <a data-view="transactions">Transactions</a>
       <a data-view="review">Review queue <span id="reviewBadge" class="badge"></span></a>
-      <a data-view="estimates">Estimates</a>
-      <a data-view="invoices">Invoices &amp; customers</a>
-      <a data-view="time">Time tracking</a>
-      <a data-view="products">Products &amp; services</a>
-      <a data-view="bills">Bills &amp; vendors</a>
-      <a data-view="recurring">Recurring</a>
-      <a data-view="mileage">Mileage</a>
       <a data-view="reconcile">Reconcile</a>
       <a data-view="accounts">Chart of accounts</a>
-      <a data-view="budgets">Budgets</a>
+      <div class="nav-group">Planning &amp; reports</div>
+      <a data-view="calendar">Money calendar</a>
       <a data-view="forecast">Cash forecast</a>
+      <a data-view="budgets">Budgets</a>
       <a data-view="profit">Why profit changed</a>
       <a data-view="taxes">Quarterly taxes</a>
       <a data-view="reports">Reports</a>
