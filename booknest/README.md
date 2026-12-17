@@ -12,13 +12,15 @@ bills). All code here is original.
 - **Multiple companies** in one database
 - **Double-entry ledger**: every entry must balance. Money is stored as integer cents, never floats.
 - **Chart of accounts** with a starter set, plus your own accounts; click any account for its **register** (running balance)
-- **Bank/card CSV import**: keyword rules, duplicate detection, and a **review queue**
+- **Bank/card import** from CSV or **OFX/QFX** (the “Quicken/Money” download most banks offer): keyword rules, duplicate detection, and a **review queue**
 - **Split transactions** ✂: share one payment between several categories (a Costco run = supplies + team lunch), with a live “left to assign” check
 - **Journal entries** for transfers and corrections, with a live debits = credits check
 - **Transaction search** by text, date range and account
 - **Invoices & customers**: products & services, **sales tax**, **partial payments**, a **printable invoice / PDF**, and overdue tracking
 - **Void invoices** sent by mistake: the entry is reversed, the history is kept
 - **Shareable invoice links** 🔗: one click copies a private link your customer can open without logging in. Turn it off any time and the link stops working.
+- **Customer portal** 🔗: one private link per customer showing all their invoices, credits and what they owe, made for phones. Turn it off any time.
+- **Late fees** (optional): a percent of what's owed and/or a flat fee, after a grace period. BookNest shows which overdue invoices qualify and creates one small late-fee invoice each, once per invoice, never a fee on a fee.
 - **Payment habits**: each customer shows how many days they usually take to pay
 - **Overdue reminders**: one click opens a polite, pre-written reminder email in your own mail app
 - **Credit notes** for refunds, discounts and returns, which lower what the customer owes
@@ -39,12 +41,14 @@ bills). All code here is original.
 - **Why did profit change?** 📊: pick a month and see it next to the month before: a plain-English summary, the accounts that helped or hurt profit (biggest first, as bars and as a table) and which customers you invoiced more or less. The month in progress is compared “so far” with the same days of last month. Works without AI.
 - **Insights** on the dashboard: spending spikes, possible double payments, customers who pay late, relying too much on one customer, profit margin, cash runway, and a warning if the forecast dips below $0
 - **Where the money goes**: your biggest expense categories this year as a bar list
+- **Quarterly taxes** 🧾: what to put aside from each quarter's profit (you choose the percent), the IRS due dates, a reminder on the dashboard 30 days ahead, and a place to record payments (kept out of your expenses). A savings guide, not a tax calculation.
 - **Close the books** through a date so past periods can't be changed, plus an **audit log** of every change
 - **Accountant packet** 📦 (Reports page): one zip for the year with the P&L, balance sheet, trial balance, general ledger, unpaid invoices and bills, sales tax, 1099s, mileage, inventory, and every receipt, plus a README explaining each file
 - **One-click backup**: a zip of the database plus all attached receipts
 - **Optional password** so other people on your network can't open your books
 - **Search everything** with Ctrl+K (or `/`): customers, invoices, bills, products, accounts, transactions and pages
 - **Works on phones**: the sidebar folds into a ☰ menu
+- **Installable app** 📲: add BookNest to your phone's home screen or your computer's dock (Install in the browser's menu). It opens without a connection and shows a banner until you're back online. Only the app's own code is stored for offline use: your numbers always come live from the server.
 - **Dark/light mode**
 - **Optional AI (Claude)**: suggests categories for imported transactions (you still confirm them), reads receipts, and **chats about your books**: follow-up questions, answers in Markdown (tables, lists), any language, a copy button, and suggested questions to start. The chat is kept in your browser per company; ＋ New chat clears it.
 
@@ -74,7 +78,7 @@ To turn on AI, sign in with `ant auth login` (or set `ANTHROPIC_API_KEY`) and re
 BOOKNEST_PASSWORD="choose-a-long-one" BOOKNEST_SECRET="$(python -c 'import secrets;print(secrets.token_hex(32))')" python app.py
 ```
 
-**Sharing note:** a shared invoice link works for anyone who has it, even with a password set. Only share it with the customer, and turn it off when you no longer need it.
+**Sharing note:** a shared invoice or portal link works for anyone who has it, even with a password set. Only share it with the customer, and turn it off when you no longer need it.
 
 **Note on speed:** BookNest uses one SQLite file, so requests take turns on the database (one at a time). That is plenty for one small business; AI calls happen outside that queue so they don't block the rest of the app.
 

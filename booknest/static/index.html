@@ -5,6 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>BookNest - Bookkeeping you own</title>
   <link rel="stylesheet" href="/static/style.css">
+  <!-- Installable app: name, icons and colors for the home screen / dock -->
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#2f7d5b">
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/static/icon-192.png">
 </head>
 <body>
   <!-- Left sidebar: company picker + navigation -->
@@ -32,6 +37,7 @@
       <a data-view="budgets">Budgets</a>
       <a data-view="forecast">Cash forecast</a>
       <a data-view="profit">Why profit changed</a>
+      <a data-view="taxes">Quarterly taxes</a>
       <a data-view="reports">Reports</a>
       <a data-view="ask">Ask your books ✨</a>
       <a data-view="settings">Settings &amp; audit log</a>
@@ -44,6 +50,7 @@
   <main>
     <div id="loader" class="loader hidden"><div class="spinner"></div></div>
     <div id="toast" class="toast hidden"></div>
+    <div id="offline" class="offline hidden" role="status">You're offline. BookNest will show your numbers again when the connection is back; nothing can be saved until then.</div>
     <!-- Each view is rendered into this element by app.js -->
     <section id="view"></section>
   </main>

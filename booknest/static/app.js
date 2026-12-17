@@ -54,7 +54,8 @@ async function api(path, options = {}) {
     if (!res.ok) throw new Error(data.error || res.statusText);
     return data;
   } catch (err) {
-    toast(err.message, true);
+    // A failed fetch while offline gets a plain-English message
+    toast(navigator.onLine ? err.message : "You're offline, so this can't be loaded or saved right now.", true);
     throw err;
   } finally {
     $("#loader").classList.add("hidden");
@@ -229,9 +230,10 @@ const views = {
           </div>
         </form>
         <form class="card" id="importForm">
-          <h2>Import bank / card CSV</h2>
-          <p class="small muted">Needs Date, Description, and Amount (or Debit/Credit) columns. Re-importing the same file is safe: duplicates are skipped.</p>
-          <input type="file" id="csvFile" accept=".csv" style="width:100%;margin-bottom:8px">
+          <h2>Import bank / card file</h2>
+          <p class="small muted">CSV (with Date, Description and Amount or Debit/Credit columns), or the OFX / QFX file
+            most banks offer as "Quicken" or "Money" download. Re-importing the same file is safe: duplicates are skipped.</p>
+          <input type="file" id="csvFile" accept=".csv,.ofx,.qfx" style="width:100%;margin-bottom:8px">
           <div class="row"><select name="bank_account_id">${accountOptions(BANKS)}</select>
             ${state.ai ? `<label class="small"><input type="checkbox" name="use_ai" checked> Let AI suggest categories</label>` : ""}</div>
           <button>Import</button>
@@ -309,8 +311,9 @@ const views = {
 
   // ------------------------------------------------------------------ invoices
   async invoices() {
-    const [customers, invoices, creditNotes, habits] = await Promise.all([api(cap("/customers")), api(cap("/invoices")),
-      api(cap("/credit-notes")), api(cap("/customers/habits"))]);
+    const [customers, invoices, creditNotes, habits, fees] = await Promise.all([api(cap("/customers")), api(cap("/invoices")),
+      api(cap("/credit-notes")), api(cap("/customers/habits")), api(cap("/late-fees"))]);
+    const lf = fees.settings;
     state.items = await api(cap("/items"));
     return `
       <h1>Invoices &amp; customers</h1>
@@ -333,8 +336,26 @@ const views = {
           <table>${customers.map((c) => `<tr><td>${esc(c.name)}<div class="small muted">${esc(c.email)}</div>
             ${habits[c.id] ? `<div class="small ${habits[c.id].days_late >= 7 ? "neg" : "muted"}" title="Average over ${habits[c.id].invoices} paid invoice(s)">
               pays in ~${habits[c.id].days_to_pay} days${habits[c.id].days_late > 0 ? ` (${habits[c.id].days_late} late)` : " ✓ on time"}</div>` : ""}</td><td class="num">${money(c.balance)}</td>
-            <td><a class="small" href="/statement/${state.company}/${c.id}" target="_blank" title="Printable statement of account">Statement</a></td></tr>`).join("")}</table>
+            <td style="white-space:nowrap"><a class="small" href="/statement/${state.company}/${c.id}" target="_blank" title="Printable statement of account">Statement</a>
+              <button class="small ghost" data-portal="${c.id}" data-label="${esc(c.name)}"
+                title="${c.portal_token ? "Portal is on: click to copy the link again" : "A private page where this customer sees all their invoices"}">🔗 Portal${c.portal_token ? " ✓" : ""}</button>
+              ${c.portal_token ? `<button class="small ghost" data-unportal="${c.id}" title="Turn the portal link off">✕</button>` : ""}</td></tr>`).join("")}</table>
         </div>
+      </div>
+      <div class="card"><h2>Late fees <span class="small muted">optional: charged once per overdue invoice, as a separate small invoice</span></h2>
+        <form id="lateFeeForm" class="row" style="align-items:end">
+          <label class="small">Percent of what's owed <input name="percent" value="${esc(lf.percent)}" style="max-width:90px"></label>
+          <label class="small">Plus a flat fee <input name="flat" value="${(lf.flat / 100).toFixed(2)}" style="max-width:90px"></label>
+          <label class="small">After this many days late <input name="grace_days" value="${lf.grace_days}" style="max-width:90px"></label>
+          <button class="small ghost" style="flex:0 0 auto">Save</button>
+        </form>
+        ${fees.rows.length ? `<table>
+          <tr><th>Invoice</th><th>Customer</th><th class="num">Days late</th><th class="num">Still owed</th><th class="num">Late fee</th></tr>
+          ${fees.rows.map((r) => `<tr><td>${esc(r.number)}</td><td>${esc(r.customer)}</td><td class="num">${r.days_late}</td>
+            <td class="num">${money(r.balance_due)}</td><td class="num">${money(r.fee)}</td></tr>`).join("")}</table>
+          <button class="small" id="applyLateFees" data-ids="${fees.rows.map((r) => r.invoice_id).join(",")}">Add ${fees.rows.length} late fee${fees.rows.length > 1 ? "s" : ""} · ${money(fees.total)}</button>
+          <span class="small muted">Check your local rules and your payment terms before charging late fees.</span>`
+        : `<p class="small muted">${Number(lf.percent) || lf.flat ? "No invoices are due a late fee right now." : "Late fees are off. Set a percent or a flat fee to turn them on."}</p>`}
       </div>
       <div class="card"><h2>All invoices</h2><table>
         <tr><th>#</th><th>Customer</th><th>Issued</th><th>Due</th><th class="num">Total</th><th class="num">Balance due</th><th>Status</th><th></th></tr>
@@ -342,7 +363,7 @@ const views = {
           <td><a href="/invoice/${state.company}/${i.id}" target="_blank" title="Open printable invoice">${esc(i.number)}</a></td>
           <td>${esc(i.customer_name)}</td><td>${esc(i.issue_date)}</td><td>${esc(i.due_date)}</td>
           <td class="num">${money(i.total)}</td><td class="num">${money(i.balance_due)}</td>
-          <td>${statusPill(i)}</td>
+          <td>${statusPill(i)}${i.late_fee_for ? ` <span class="pill muted-pill">late fee</span>` : ""}</td>
           <td style="white-space:nowrap">${i.balance_due > 0 ? `<button class="small" data-pay="invoice" data-id="${i.id}" data-due="${i.balance_due}" data-label="${esc(i.number)}">Receive payment</button>
             <button class="small ghost" data-pay="credit" data-id="${i.id}" data-due="${i.balance_due}" data-label="${esc(i.number)}" title="Refund, discount or returned goods">Credit</button>` : ""}
             ${i.overdue && i.customer_email ? `<a class="small" href="${reminderLink(i)}" title="Opens a reminder email in your mail app">✉ Remind</a>` : ""}
@@ -813,6 +834,49 @@ const views = {
       </table></div>`;
   },
 
+  // ---------------------------------------------------------- quarterly taxes
+  async taxes() {
+    const year = state.taxYear || new Date().getFullYear();
+    const tx = await api(cap(`/taxes?year=${year}`));
+    const STATUS = { future: ["muted-pill", "not started"], "in progress": ["", "in progress"],
+                     due: ["warn", "payment due"], past: ["muted-pill", "due date passed"] };
+    const nxt = tx.next;
+    return `
+      <h1>Quarterly taxes</h1>
+      <p class="muted">If you work for yourself, nobody takes tax out of your pay, so the IRS expects payments four times a year.
+        BookNest suggests what to put aside from each quarter's profit. It's a savings guide, not a tax calculation:
+        your accountant can tell you the right percent and the exact amounts.</p>
+      <div class="grid">
+        ${stat(`Put aside for ${year}`, tx.total_set_aside, `${esc(tx.percent)}% of profit`, "muted")}
+        ${stat("Paid so far", tx.paid)}
+        ${stat("Still to pay", tx.remaining)}
+        ${nxt ? stat(`Next: ${nxt.quarter}, due ${nxt.due}`, nxt.set_aside, "or the next business day", "muted") : ""}
+      </div>
+      <div class="card"><h2>${year} by quarter</h2><table>
+        <tr><th>Quarter</th><th>Profit from</th><th>Due</th><th class="num">Profit</th><th class="num">Put aside</th><th></th></tr>
+        ${tx.quarters.map((q) => `<tr><td><strong>${q.quarter}</strong></td><td class="small">${q.start} → ${q.end}</td>
+          <td>${q.due}</td><td class="num ${q.profit < 0 ? "neg" : ""}">${money(q.profit)}</td><td class="num">${money(q.set_aside)}</td>
+          <td><span class="pill ${STATUS[q.status][0]}">${STATUS[q.status][1]}</span></td></tr>`).join("")}
+      </table>
+      <p class="small muted">The quarters are uneven (2, 3 and 4 months) because that's how the IRS sets them. A loss in one quarter means nothing to put aside for it.</p></div>
+      <div class="two">
+        <form class="card" id="taxPayForm"><h2>Record a tax payment</h2>
+          <div class="row"><input type="date" name="date" value="${today()}" required>
+            <input name="amount" placeholder="Amount" value="${nxt ? (nxt.set_aside / 100).toFixed(2) : ""}" required></div>
+          <div class="row"><select name="account_id" title="Paid from">${accountOptions(BANKS)}</select>
+            <input name="label" value="${nxt ? `${nxt.quarter} ${year}` : ""}" placeholder="e.g. Q2 ${year}"></div>
+          <button>Record payment</button>
+          <p class="small muted">Recorded as "Estimated Tax Payments" (an owner's equity account), not as a business expense.</p></form>
+        <div class="card"><h2>Settings</h2>
+          <form id="taxPctForm" class="row" style="align-items:end"><label class="small">Percent of profit to put aside
+            <input name="percent" value="${esc(tx.percent)}" style="max-width:90px"></label><button class="small ghost" style="flex:0 0 auto">Save</button></form>
+          <form id="taxYearForm" class="row" style="align-items:end"><label class="small">Year <input name="year" value="${year}" style="max-width:90px"></label>
+            <button class="small ghost" style="flex:0 0 auto">Show</button></form>
+          <p class="small muted">25–30% is a common starting point for US sole owners (federal income tax plus self-employment tax). State tax is extra.</p>
+        </div>
+      </div>`;
+  },
+
   // --------------------------------------------------------------- time
   async time() {
     const [t, customers] = await Promise.all([api(cap("/time")), api(cap("/customers"))]);
@@ -880,7 +944,7 @@ const views = {
       <div class="grid">
         ${stat(`Profit · ${pc.label}`, pc.this.net)}
         ${stat(`Profit · ${pc.prev_label}`, pc.prev.net)}
-        ${stat("Change", pc.change, pc.change > 0 ? "▲ up" : pc.change < 0 ? "▼ down" : "no change")}
+        ${stat("Change", pc.change, pc.change > 0 ? "▲ up" : pc.change < 0 ? "▼ down" : "no change", pc.change > 0 ? "pos" : pc.change < 0 ? "neg" : "muted")}
       </div>
       <div class="card"><h2>In plain English</h2>
         <ul class="explain">${pc.summary.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>
@@ -1023,10 +1087,11 @@ function updateSplitLeft() {
 }
 
 // Small HTML builders reused by several views
-function stat(label, value, note = "") {
+// tone colors the note: "neg" for warnings (the default), "pos" for good news, "muted" for plain info
+function stat(label, value, note = "", tone = "neg") {
   return `<div class="card stat"><div class="label">${label}</div>
     <div class="value ${value < 0 ? "neg" : ""}">${money(value)}</div>
-    ${note ? `<div class="small neg">${note}</div>` : ""}</div>`;
+    ${note ? `<div class="small ${tone}">${note}</div>` : ""}</div>`;
 }
 function itemRow() {
   const opts = state.items.map((it) => `<option value="${it.id}" data-desc="${esc(it.description || it.name)}" data-price="${it.price}">${esc(it.name)}</option>`).join("");
@@ -1324,6 +1389,10 @@ async function handleSubmit(e) {
       localStorage[`rate:${state.company}`] = d.rate;
       await post("/time", d); toast("Time added"); break;
     case "profitForm": state.profitMonth = d.month; break;
+    case "lateFeeForm": await post("/late-fees/settings", d); toast("Late fee settings saved"); break;
+    case "taxPctForm": await post("/taxes/percent", d); toast("Saved"); break;
+    case "taxYearForm": state.taxYear = Number(d.year) || null; break;
+    case "taxPayForm": await post("/taxes/pay", d); toast("Tax payment recorded"); break;
     case "receiptForm": {
       // A receipt is money spent, so the amount is saved as negative
       const amount = "-" + String(d.amount).replace(/^[-$\s]+/, "");
@@ -1413,7 +1482,7 @@ async function handleSubmit(e) {
     }
     case "importForm": {
       const file = $("#csvFile").files[0];
-      if (!file) return toast("Choose a CSV file first", true);
+      if (!file) return toast("Choose a CSV, OFX or QFX file first", true);
       const r = await post("/import", { csv: await file.text(), bank_account_id: d.bank_account_id, use_ai: !!d.use_ai });
       toast(`Imported ${r.imported}, skipped ${r.skipped_duplicates} duplicates` + (r.ai_suggested ? `, AI suggested ${r.ai_suggested}` : ""));
       break;
@@ -1475,6 +1544,12 @@ async function handleClick(e) {
     catch { prompt(`Copy this link for ${t.dataset.label}:`, url); }   // clipboard blocked: show it instead
     return render();
   }
+  if (t.dataset.portal) {
+    const { url } = await api(cap(`/customers/${t.dataset.portal}/portal`), { method: "POST", body: {} });
+    try { await navigator.clipboard.writeText(url); toast(`Portal link for ${t.dataset.label} copied. They'll see all their invoices there.`); }
+    catch { prompt(`Copy this portal link for ${t.dataset.label}:`, url); }
+    return render();
+  }
   if (t.dataset.stock) return openStockDialog(t.dataset);
   if (t.dataset.history) return openHistory(t.dataset.history, t.dataset.name);
   if (t.closest("#openSearch")) return openSearch();
@@ -1521,6 +1596,12 @@ async function handleClick(e) {
   } else if (t.dataset.unshare && confirm("Turn this link off? Anyone who has it won't be able to open the invoice.")) {
     await api(cap(`/invoices/${t.dataset.unshare}/share`), { method: "DELETE" });
     toast("Link turned off");
+  } else if (t.dataset.unportal && confirm("Turn this customer's portal link off? The old link will stop working.")) {
+    await api(cap(`/customers/${t.dataset.unportal}/portal`), { method: "DELETE" });
+    toast("Portal link turned off");
+  } else if (t.id === "applyLateFees" && confirm("Create these late-fee invoices? Each one is a separate invoice to the customer.")) {
+    const r = await api(cap("/late-fees/apply"), { method: "POST", body: { invoice_ids: t.dataset.ids.split(",") } });
+    toast(`${r.created.length} late-fee invoice(s) created`);
   } else if (t.id === "stopTimer") {
     await api(cap("/time/stop"), { method: "POST", body: {} });
     toast("Time saved");
@@ -1690,7 +1771,7 @@ async function render() {
   try { $("#view").innerHTML = await views[state.view](); } catch { /* toast already shown */ }
   updateInvoiceTotals(); updateJournalDiff(); updateRecSummary();
   if (state.view === "ask") { scrollChat(); $("#askInput")?.focus(); }
-  const pending = await fetch(cap("/transactions?unreviewed=1")).then((r) => r.json());
+  const pending = await fetch(cap("/transactions?unreviewed=1")).then((r) => r.json()).catch(() => []);
   $("#reviewBadge").textContent = pending.length || "";
 }
 function go(view, draw = true) {
@@ -1742,4 +1823,18 @@ function toggleTheme(force) {
 }
 toggleTheme(localStorage.theme ? localStorage.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches);
 
-loadCompanies();
+loadCompanies().catch(() => {});   // offline at start: the banner explains, "online" retries
+
+// ============================================================ installable app
+// Register the service worker (see sw.js). It only caches the app's code, so
+// BookNest opens without a connection, but your numbers always come live
+// from the server.
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {}));
+}
+// A banner while the connection is down, so failed saves aren't a mystery
+function showOnline() { $("#offline").classList.toggle("hidden", navigator.onLine); }
+// Back online: if the app started offline, nothing was loaded yet, so load it all
+window.addEventListener("online", () => { showOnline(); state.company ? render() : loadCompanies().catch(() => {}); });
+window.addEventListener("offline", showOnline);
+showOnline();

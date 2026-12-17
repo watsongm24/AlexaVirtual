@@ -99,11 +99,17 @@ app.secret_key = os.environ.get("BOOKNEST_SECRET") or secrets.token_hex(32)
 app.config.update(SESSION_COOKIE_SAMESITE="Strict", SESSION_COOKIE_HTTPONLY=True)
 
 
+PUBLIC_ENDPOINTS = ("login", "public_invoice", "portal_page", "portal_invoice",
+                    "static", "service_worker", "manifest")
+
+
 @app.before_request
 def require_login():
     """When BOOKNEST_PASSWORD is set, every page except /login needs a login."""
-    # The login page and customers' shared-invoice links are open to everyone
-    if not PASSWORD or session.get("logged_in") or request.endpoint in ("login", "public_invoice"):
+    # Open to everyone: the login page, customers' invoice and portal links,
+    # and the app's own code/icons (static files hold no business data, and
+    # the browser fetches the app manifest without the login cookie)
+    if not PASSWORD or session.get("logged_in") or request.endpoint in PUBLIC_ENDPOINTS:
         return None
     if request.path.startswith("/api/"):
         return jsonify({"error": "Please log in"}), 401
@@ -258,8 +264,9 @@ def delete_transaction(cid, tid):
 def import_csv(cid):
     b = body()
     use_ai = b.get("use_ai") and ai.available()
-    result = ledger.import_bank_csv(cid, b["csv"], int(b["bank_account_id"]),
-                                    categorizer=ai.categorize if use_ai else None)
+    # "csv" holds the file's text; CSV and OFX/QFX are told apart by content
+    result = ledger.import_bank_file(cid, b["csv"], int(b["bank_account_id"]),
+                                     categorizer=ai.categorize if use_ai else None)
     return jsonify(result)
 
 
@@ -531,10 +538,98 @@ def public_invoice(token):
     inv = ledger.invoice_by_token(token)
     if not inv:
         return "This invoice link is not valid (it may have been turned off).", 404
-    resp = Response(render_template("invoice.html", inv=inv, fmt=fmt, public=True))
-    # Keep the secret link out of other sites' logs, and out of search engines
-    resp.headers["Referrer-Policy"] = "no-referrer"
-    resp.headers["X-Robots-Tag"] = "noindex"
+    return _private(Response(render_template("invoice.html", inv=inv, fmt=fmt, public=True)))
+
+
+def _private(resp):
+    """Headers for pages opened from secret links."""
+    resp.headers["Referrer-Policy"] = "no-referrer"     # keep the link out of other sites' logs
+    resp.headers["X-Robots-Tag"] = "noindex"            # ...and out of search engines
+    resp.headers["Cache-Control"] = "no-store"          # don't keep copies on shared computers
+    return resp
+
+
+# ---------------------------------------------------------- customer portal
+@app.post("/api/<int:cid>/customers/<int:cust_id>/portal")
+def share_portal(cid, cust_id):
+    token = ledger.share_customer(cid, cust_id)
+    return jsonify({"url": request.host_url.rstrip("/") + f"/c/{token}"})
+
+
+@app.delete("/api/<int:cid>/customers/<int:cust_id>/portal")
+def unshare_portal(cid, cust_id):
+    ledger.unshare_customer(cid, cust_id)
+    return jsonify({"ok": True})
+
+
+@app.get("/c/<token>")
+def portal_page(token):
+    """A customer's own page: all their invoices and what they owe."""
+    p = ledger.portal(token)
+    if not p:
+        return "This link is not valid (it may have been turned off).", 404
+    return _private(Response(render_template("portal.html", p=p, fmt=fmt)))
+
+
+@app.get("/c/<token>/invoice/<int:iid>")
+def portal_invoice(token, iid):
+    inv = ledger.portal_invoice(token, iid)
+    if not inv:
+        return "This link is not valid (it may have been turned off).", 404
+    return _private(Response(render_template("invoice.html", inv=inv, fmt=fmt, public=True, back_url=f"/c/{token}")))
+
+
+# -------------------------------------------------------------- late fees
+@app.get("/api/<int:cid>/late-fees")
+def late_fees(cid):
+    return jsonify(ledger.late_fee_preview(cid))
+
+
+@app.post("/api/<int:cid>/late-fees/settings")
+def late_fee_settings(cid):
+    b = body()
+    ledger.set_late_fee_settings(cid, b.get("percent") or "0", to_cents(b.get("flat") or 0),
+                                 int(b.get("grace_days") or 0))
+    return jsonify({"ok": True})
+
+
+@app.post("/api/<int:cid>/late-fees/apply")
+def apply_late_fees(cid):
+    return jsonify({"created": ledger.apply_late_fees(cid, body().get("invoice_ids") or [])})
+
+
+# ----------------------------------------------------------- estimated tax
+@app.get("/api/<int:cid>/taxes")
+def taxes(cid):
+    return jsonify(ledger.estimated_tax(cid, int(request.args.get("year") or date.today().year)))
+
+
+@app.post("/api/<int:cid>/taxes/percent")
+def tax_percent(cid):
+    ledger.set_tax_set_aside(cid, body().get("percent"))
+    return jsonify({"ok": True})
+
+
+@app.post("/api/<int:cid>/taxes/pay")
+def pay_tax(cid):
+    b = body()
+    tid = ledger.pay_estimated_tax(cid, b["date"], to_cents(b["amount"]), int(b["account_id"]), b.get("label", ""))
+    return jsonify({"id": tid})
+
+
+# ------------------------------------------------------- installable app
+@app.get("/manifest.webmanifest")
+def manifest():
+    """Tells the browser BookNest can be installed like an app."""
+    return send_file(os.path.join(HERE, "static", "manifest.webmanifest"), mimetype="application/manifest+json")
+
+
+@app.get("/sw.js")
+def service_worker():
+    """The service worker must be served from the site root so it can look
+    after every page (a worker only controls URLs at or below its own)."""
+    resp = send_file(os.path.join(HERE, "static", "sw.js"), mimetype="text/javascript")
+    resp.headers["Cache-Control"] = "no-cache"   # always check for a newer version
     return resp
 
 
@@ -964,6 +1059,8 @@ def ask(cid):
         "this_month_so_far_vs_last_month": ledger.profit_change(cid, date.today().strftime("%Y-%m")),
         "cash_forecast_90_days": {k: v for k, v in ledger.cash_forecast(cid, 90).items() if k != "series"},
         "unbilled_time": ledger.list_time(cid)["unbilled"],
+        "estimated_tax_this_year": ledger.estimated_tax(cid, date.today().year),
+        "late_fees_waiting": ledger.late_fee_preview(cid),
     }
     b = body()
     try:

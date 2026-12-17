@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<!-- Customer portal: everything one customer has been billed, and what they
+     owe. Opened from a secret link, no login. Jinja auto-escapes all values. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>{{ p.customer.name }} · {{ p.company.name }}</title>
+  <style>
+    body { font: 15px/1.5 system-ui, sans-serif; color: #1d2330; background: #f6f7f9; margin: 0; }
+    .wrap { max-width: 820px; margin: 0 auto; padding: 32px 20px; }
+    .muted { color: #6b7385; } .small { font-size: 13px; }
+    h1 { font-size: 24px; margin: 0 0 4px; }
+    .card { background: #fff; border: 1px solid #e3e6ec; border-radius: 12px; padding: 18px 20px; margin: 16px 0; overflow-x: auto; }
+    .due { display: flex; gap: 24px; flex-wrap: wrap; align-items: baseline; }
+    .big { font-size: 34px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .late { color: #b4441b; font-weight: 600; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 9px 6px; border-bottom: 1px solid #e3e6ec; text-align: left; white-space: nowrap; }
+    th { font-size: 12px; text-transform: uppercase; color: #6b7385; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .pill { font-size: 12px; padding: 2px 9px; border-radius: 10px; background: #e3f2ea; color: #2f7d5b; }
+    .pill.open { background: #f8e7c8; color: #8a5a00; } .pill.over { background: #f6d5d1; color: #8e2b20; }
+    a { color: #2f7d5b; font-weight: 600; }
+    /* Phones: drop the less important columns so "Still owed" fits */
+    @media (max-width: 600px) { .wrap { padding: 20px 12px; } .big { font-size: 28px; } .wide { display: none; }
+      .card { padding: 14px 12px; } th, td { padding: 9px 4px; } }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="muted small">{{ p.company.name }}</div>
+  <h1>Hello, {{ p.customer.name }}</h1>
+  <p class="muted">Here are your invoices from {{ p.company.name }}. This page always shows the latest.</p>
+
+  <div class="card due">
+    <div><div class="muted small">You owe</div><div class="big">${{ fmt(p.balance_due) }}</div></div>
+    {% if p.overdue %}<div class="late">${{ fmt(p.overdue) }} is past due</div>
+    {% elif p.balance_due == 0 %}<div class="pill">✓ All paid up. Thank you!</div>{% endif %}
+  </div>
+
+  <div class="card">
+    <h2 style="font-size:17px;margin:0 0 8px">Invoices</h2>
+    <table>
+      <tr><th>Invoice</th><th class="wide">Issued</th><th>Due</th><th class="num wide">Total</th><th class="num">Still owed</th><th></th></tr>
+      {% for i in p.invoices %}
+      <tr>
+        <td><a href="{{ request.path }}/invoice/{{ i.id }}">{{ i.number }}</a></td>
+        <td class="wide">{{ i.issue_date }}</td><td>{{ i.due_date }}</td>
+        <td class="num wide">${{ fmt(i.total) }}</td><td class="num">${{ fmt(i.balance_due) }}</td>
+        <td>{% if i.balance_due == 0 %}<span class="pill">Paid</span>
+            {% elif i.overdue %}<span class="pill over">Overdue</span>
+            {% else %}<span class="pill open">Open</span>{% endif %}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="muted">No invoices yet.</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+
+  {% if p.credit_notes %}
+  <div class="card">
+    <h2 style="font-size:17px;margin:0 0 8px">Credits</h2>
+    <table>
+      <tr><th>Credit</th><th>Date</th><th>On invoice</th><th>Reason</th><th class="num">Amount</th></tr>
+      {% for c in p.credit_notes %}
+      <tr><td>{{ c.number }}</td><td>{{ c.date }}</td><td>{{ c.invoice_number }}</td><td>{{ c.reason }}</td>
+          <td class="num">${{ fmt(c.amount) }}</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+  {% endif %}
+
+  <p class="muted small">Questions about an invoice? Reply to the email this link came in.</p>
+</div>
+</body>
+</html>

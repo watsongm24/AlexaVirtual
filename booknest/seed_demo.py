@@ -111,6 +111,10 @@ lg.add_time(cid, river, d(2), "2", "Brochure photo selection", 8_000)
 # One card payment split between two categories
 lg.split_entry(cid, d(8), "Costco run (supplies + team lunch)", -16_480, A("2000"), [(A("6300"), 11_230), (A("6200"), 5_250)])
 
+# Late fees: 1.5% of what's owed, after 5 days of grace (not applied yet:
+# the Invoices page shows which invoices would get one)
+lg.set_late_fee_settings(cid, "1.5", 0, 5)
+
 # Reconcile checking through ~2 months ago, so the reconcile screen has history
 info = lg.reconcile_start(cid, A("1000"), d(60))
 lg.reconcile_finish(cid, A("1000"), d(60), info["beginning_balance"] + sum(l["amount"] for l in info["lines"]),

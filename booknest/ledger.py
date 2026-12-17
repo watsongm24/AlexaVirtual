@@ -20,6 +20,7 @@ import io
 import json
 import re
 import secrets
+from html import unescape as html_unescape
 import sqlite3
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -364,6 +365,15 @@ MIGRATIONS = [
     ("companies", "mileage_rate", "INTEGER NOT NULL DEFAULT 70", None),
     # Secret token for the customer's view-only invoice link (NULL = not shared)
     ("invoices", "share_token", "TEXT", None),
+    # Customer portal: one secret link showing all of a customer's invoices
+    ("customers", "portal_token", "TEXT", None),
+    # Late fees: settings per company, and which invoice a fee invoice is for
+    ("companies", "late_fee_percent", "TEXT NOT NULL DEFAULT '0'", None),
+    ("companies", "late_fee_flat", "INTEGER NOT NULL DEFAULT 0", None),       # cents
+    ("companies", "late_fee_grace_days", "INTEGER NOT NULL DEFAULT 0", None),
+    ("invoices", "late_fee_for", "INTEGER REFERENCES invoices(id)", None),
+    # Share of profit to put aside for income tax (a percent, as text)
+    ("companies", "tax_set_aside_percent", "TEXT NOT NULL DEFAULT '25'", None),
 ]
 
 FREQUENCY_MONTHS = {"monthly": 1, "quarterly": 3, "yearly": 12}
@@ -778,11 +788,7 @@ class Ledger:
         if not c_date or not c_desc or not (c_amt or (c_debit and c_credit)):
             raise LedgerError("CSV needs Date, Description and Amount (or Debit/Credit) columns")
 
-        uncategorized_exp = self.account_by_code(company_id, "6900")["id"]
-        uncategorized_inc = self.account_by_code(company_id, "4999")["id"]
-        accounts = self.list_accounts(company_id)
-        imported, skipped, to_ai = 0, 0, []
-
+        rows = []
         for row in reader:
             txn_date = _parse_date(row[c_date])
             desc = (row[c_desc] or "").strip()
@@ -792,6 +798,52 @@ class Ledger:
                 out = to_cents(row[c_debit]) if (row.get(c_debit) or "").strip() else 0
                 inn = to_cents(row[c_credit]) if (row.get(c_credit) or "").strip() else 0
                 amount = inn - abs(out)
+            rows.append((txn_date, desc, amount))
+        return self._import_rows(company_id, rows, bank_account_id, categorizer)
+
+    def import_bank_ofx(self, company_id, text, bank_account_id, categorizer=None):
+        """Import an OFX or QFX file (Quicken / Money format that most banks offer).
+
+        Both the old SGML style (tags without closing tags) and the newer XML
+        style look like this inside, so one simple reader handles both:
+            <STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20260105120000<TRNAMT>-42.10
+            <FITID>9981<NAME>STAPLES 0042<MEMO>Store purchase</STMTTRN>
+        """
+        self._check_account(company_id, bank_account_id)
+        blocks = re.findall(r"<STMTTRN>(.*?)</STMTTRN>", text, re.S | re.I)
+        if not blocks:
+            raise LedgerError("No transactions found in this OFX/QFX file")
+        rows = []
+        for blk in blocks:
+            def tag(name):
+                m = re.search(rf"<{name}>([^<\r\n]*)", blk, re.I)
+                return html_unescape(m.group(1).strip()) if m else ""
+            posted = tag("DTPOSTED")[:8]                      # YYYYMMDD, then time we ignore
+            if not re.fullmatch(r"\d{8}", posted):
+                raise LedgerError(f"Bad date in OFX file: {tag('DTPOSTED')!r}")
+            name, memo = tag("NAME"), tag("MEMO")
+            # Use the payee name; add the memo when it says something extra
+            desc = name or memo
+            if name and memo and memo.lower() not in name.lower():
+                desc = f"{name} - {memo}"
+            rows.append((f"{posted[:4]}-{posted[4:6]}-{posted[6:]}", desc or "(no description)",
+                         to_cents(tag("TRNAMT") or "0")))
+        return self._import_rows(company_id, rows, bank_account_id, categorizer)
+
+    def import_bank_file(self, company_id, text, bank_account_id, categorizer=None):
+        """CSV or OFX/QFX: look at the content, not the file name."""
+        if re.search(r"<OFX>|OFXHEADER", text[:4000], re.I):
+            return self.import_bank_ofx(company_id, text, bank_account_id, categorizer)
+        return self.import_bank_csv(company_id, text, bank_account_id, categorizer)
+
+    def _import_rows(self, company_id, rows, bank_account_id, categorizer=None):
+        """Shared by CSV and OFX import. rows = [(iso_date, description, cents)]."""
+        uncategorized_exp = self.account_by_code(company_id, "6900")["id"]
+        uncategorized_inc = self.account_by_code(company_id, "4999")["id"]
+        accounts = self.list_accounts(company_id)
+        imported, skipped, to_ai = 0, 0, []
+
+        for txn_date, desc, amount in rows:
             if amount == 0:
                 continue
             if self._is_duplicate(company_id, bank_account_id, txn_date, desc, amount):
@@ -2052,11 +2104,187 @@ class Ledger:
 
         # 7. The forecast's low point
         fc = self.cash_forecast(company_id, 90, iso(today))
+        # Estimated tax: remind 30 days before a due date, if there is something to put aside
+        tax = self.estimated_tax(company_id, today.year if today.month > 1 or today.day > 15 else today.year - 1, today)
+        nxt = tax["next"]
+        if nxt and nxt["set_aside"] > 0 and (date.fromisoformat(nxt["due"]) - today).days <= 30:
+            out.append({"level": "info", "title": f"{nxt['quarter']} estimated tax is due {nxt['due']}",
+                        "detail": f"Setting aside {tax['percent']}% of that quarter's profit would be "
+                                  f"${fmt(nxt['set_aside'])}. See Quarterly taxes."})
+
         if fc["first_negative"]:
             out.append({"level": "warn", "title": f"Cash could run out around {fc['first_negative']}",
                         "detail": "Based on unpaid bills and expected payments. See the cash forecast."})
         order = {"warn": 0, "info": 1, "good": 2}
         return sorted(out, key=lambda i: order[i["level"]])
+
+    # ---------------------------------------------------------- customer portal
+    def share_customer(self, company_id, customer_id):
+        """One secret link per customer showing ALL their invoices and what
+        they owe. Same idea as an invoice link: random, stable, revocable."""
+        cust = self._one("SELECT * FROM customers WHERE id=? AND company_id=?", (customer_id, company_id))
+        if not cust:
+            raise LedgerError("Customer not found")
+        if cust["portal_token"]:
+            return cust["portal_token"]
+        token = secrets.token_urlsafe(24)
+        with self.db:
+            self.db.execute("UPDATE customers SET portal_token=? WHERE id=?", (token, customer_id))
+            self._log(company_id, "share", f"Portal link created for {cust['name']}")
+        return token
+
+    def unshare_customer(self, company_id, customer_id):
+        with self.db:
+            if not self.db.execute("UPDATE customers SET portal_token=NULL WHERE id=? AND company_id=?",
+                                   (customer_id, company_id)).rowcount:
+                raise LedgerError("Customer not found")
+
+    def portal(self, token):
+        """What a customer sees on their portal page, or None for a bad token."""
+        if not token or len(token) < 20:
+            return None
+        cust = self._one("SELECT * FROM customers WHERE portal_token=?", (token,))
+        if not cust:
+            return None
+        cid = cust["company_id"]
+        invoices = [i for i in self.list_invoices(cid) if i["customer_id"] == cust["id"] and i["status"] != "void"]
+        return {"customer": cust, "company": self._one("SELECT * FROM companies WHERE id=?", (cid,)),
+                "invoices": invoices,
+                "balance_due": sum(i["balance_due"] for i in invoices),
+                "overdue": sum(i["balance_due"] for i in invoices if i["overdue"]),
+                "credit_notes": self._rows(
+                    """SELECT cn.number, cn.date, cn.amount, cn.reason, i.number AS invoice_number
+                         FROM credit_notes cn JOIN invoices i ON i.id=cn.invoice_id
+                        WHERE i.customer_id=? ORDER BY cn.date DESC""", (cust["id"],))}
+
+    def portal_invoice(self, token, invoice_id):
+        """One invoice through the portal: only if it belongs to that customer."""
+        p = self.portal(token)
+        if not p or not any(i["id"] == invoice_id for i in p["invoices"]):
+            return None
+        return self.get_invoice(p["company"]["id"], invoice_id)
+
+    # ---------------------------------------------------------------- late fees
+    def get_late_fee_settings(self, company_id):
+        c = self._one("SELECT late_fee_percent, late_fee_flat, late_fee_grace_days FROM companies WHERE id=?",
+                      (company_id,))
+        return {"percent": c["late_fee_percent"], "flat": c["late_fee_flat"], "grace_days": c["late_fee_grace_days"]}
+
+    def set_late_fee_settings(self, company_id, percent="0", flat_cents=0, grace_days=0):
+        pct = Decimal(str(percent or "0"))
+        if not 0 <= pct <= 25:
+            raise LedgerError("Late fee percent must be between 0 and 25")
+        if flat_cents < 0 or not 0 <= int(grace_days) <= 365:
+            raise LedgerError("Flat fee can't be negative, and grace days must be 0-365")
+        with self.db:
+            self.db.execute("""UPDATE companies SET late_fee_percent=?, late_fee_flat=?, late_fee_grace_days=?
+                                WHERE id=?""", (str(pct), flat_cents, int(grace_days), company_id))
+            self._log(company_id, "settings", f"Late fees: {pct}% + {fmt(flat_cents)} after {grace_days} day(s)")
+
+    def late_fee_preview(self, company_id, today=None):
+        """Overdue invoices that would get a late fee, and how much.
+
+        Rules (kept simple on purpose, and easy to explain to a customer):
+          - an invoice must be overdue by MORE than the grace days,
+          - fee = flat amount + percent of what's still owed,
+          - one fee per invoice (a voided fee invoice doesn't count),
+          - fee invoices themselves never get fees (no fees on fees).
+        """
+        today = today or date.today()
+        st = self.get_late_fee_settings(company_id)
+        pct, flat = Decimal(st["percent"]), st["flat"]
+        if not pct and not flat:
+            return {"settings": st, "rows": [], "total": 0}
+        charged = {r["late_fee_for"] for r in self._rows(
+            "SELECT late_fee_for FROM invoices WHERE company_id=? AND late_fee_for IS NOT NULL AND status!='void'",
+            (company_id,))}
+        rows = []
+        for inv in self.list_invoices(company_id):
+            if inv["balance_due"] <= 0 or inv["late_fee_for"] or inv["id"] in charged:
+                continue
+            late = (today - date.fromisoformat(inv["due_date"])).days
+            if late <= st["grace_days"]:
+                continue
+            fee = flat + int((inv["balance_due"] * pct / 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            rows.append({"invoice_id": inv["id"], "number": inv["number"], "customer": inv["customer_name"],
+                         "balance_due": inv["balance_due"], "days_late": late, "fee": fee})
+        return {"settings": st, "rows": rows, "total": sum(r["fee"] for r in rows)}
+
+    def apply_late_fees(self, company_id, invoice_ids, today=None, due_days=14):
+        """Create one small invoice per overdue invoice for its late fee.
+        The fee is income (4200 Late Fee Income), billed to the same customer."""
+        today = today or date.today()
+        preview = {r["invoice_id"]: r for r in self.late_fee_preview(company_id, today)["rows"]}
+        wanted = [int(i) for i in invoice_ids]
+        if not wanted or any(i not in preview for i in wanted):
+            raise LedgerError("Some of those invoices don't qualify for a late fee (already charged, paid, or not late enough)")
+        self._ensure_account(company_id, "4200", "Late Fee Income", "income")
+        created = []
+        for inv_id in wanted:
+            r = preview[inv_id]
+            orig = self._one("SELECT customer_id FROM invoices WHERE id=?", (inv_id,))
+            fee_id = self.create_invoice(
+                company_id, orig["customer_id"], today.isoformat(), (today + timedelta(days=due_days)).isoformat(),
+                [{"description": f"Late fee on {r['number']} ({r['days_late']} days overdue)",
+                  "unit_price": str(Decimal(r["fee"]) / 100)}], "0", income_account_code="4200")
+            with self.db:
+                self.db.execute("UPDATE invoices SET late_fee_for=? WHERE id=?", (inv_id, fee_id))
+            created.append(fee_id)
+        return created
+
+    # ------------------------------------------------------ estimated taxes
+    # US federal estimated tax periods are uneven on purpose (IRS rules).
+    TAX_QUARTERS = [("Q1", (1, 1), (3, 31), (4, 15), 0), ("Q2", (4, 1), (5, 31), (6, 15), 0),
+                    ("Q3", (6, 1), (8, 31), (9, 15), 0), ("Q4", (9, 1), (12, 31), (1, 15), 1)]
+
+    def set_tax_set_aside(self, company_id, percent):
+        pct = Decimal(str(percent or "0"))
+        if not 0 <= pct <= 60:
+            raise LedgerError("Set-aside percent must be between 0 and 60")
+        with self.db:
+            self.db.execute("UPDATE companies SET tax_set_aside_percent=? WHERE id=?", (str(pct), company_id))
+
+    def estimated_tax(self, company_id, year, today=None):
+        """How much of each quarter's profit to put aside for income tax.
+
+        This is a savings guide, not a tax calculation: it simply takes your
+        chosen percent of profit. Payments you record go to equity account
+        3200 "Estimated Tax Payments" (for a sole owner, paying personal
+        income tax from the business account is like an owner draw).
+        """
+        today = today or date.today()
+        pct = Decimal(self._one("SELECT tax_set_aside_percent FROM companies WHERE id=?",
+                                (company_id,))["tax_set_aside_percent"])
+        acct = self._ensure_account(company_id, "3200", "Estimated Tax Payments", "equity")
+        quarters, total_aside, next_due = [], 0, None
+        for name, (sm, sd), (em, ed), (dm, dd), next_year in self.TAX_QUARTERS:
+            start, end = date(year, sm, sd), date(year, em, ed)
+            due = date(year + next_year, dm, dd)
+            if start > today:
+                profit, status = 0, "future"
+            else:
+                profit = self.profit_and_loss(company_id, start.isoformat(), min(end, today).isoformat())["net_income"]
+                status = "in progress" if today <= end else ("due" if today <= due else "past")
+            aside = int((max(profit, 0) * pct / 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            total_aside += aside
+            q = {"quarter": name, "start": start.isoformat(), "end": end.isoformat(), "due": due.isoformat(),
+                 "profit": profit, "set_aside": aside, "status": status}
+            quarters.append(q)
+            if next_due is None and due >= today and status != "future":
+                next_due = q
+        # Payments for a tax year run from mid-January to mid-January
+        paid = self._one("""SELECT COALESCE(SUM(l.amount),0) AS s FROM lines l JOIN transactions t ON t.id=l.transaction_id
+                             WHERE l.account_id=? AND t.date BETWEEN ? AND ?""",
+                         (acct, f"{year}-01-16", f"{year + 1}-01-15"))["s"]
+        return {"year": year, "percent": str(pct), "quarters": quarters, "total_set_aside": total_aside,
+                "paid": paid, "remaining": max(total_aside - paid, 0), "next": next_due}
+
+    def pay_estimated_tax(self, company_id, pay_date, amount_cents, from_account_id, label=""):
+        if amount_cents <= 0:
+            raise LedgerError("Amount must be more than zero")
+        acct = self._ensure_account(company_id, "3200", "Estimated Tax Payments", "equity")
+        return self.post(company_id, pay_date, f"Estimated tax payment {label}".strip(),
+                         [(acct, amount_cents), (from_account_id, -amount_cents)])
 
     # ------------------------------------------------------------ time tracking
     def _time_customer(self, company_id, customer_id):

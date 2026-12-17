@@ -3,6 +3,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ inv.number }} · {{ inv.company.name }}</title>
   <style>
     body { font: 14px/1.5 system-ui, sans-serif; color: #1d2330; max-width: 760px; margin: 40px auto; padding: 0 24px; }
@@ -24,7 +25,7 @@
   </style>
 </head>
 <body>
-  <p class="no-print"><button onclick="window.print()">🖨 Print / Save as PDF</button></p>
+  <p class="no-print">{% if back_url %}<a href="{{ back_url }}" style="margin-right:12px">← All invoices</a>{% endif %}<button onclick="window.print()">🖨 Print / Save as PDF</button></p>
   {% if inv.status == 'void' %}<div class="void">VOID: this invoice was cancelled and nothing is owed.</div>{% endif %}
   {% if inv.status == 'paid' %}<div class="paid">✓ Paid in full. Thank you!</div>{% endif %}
   <header>

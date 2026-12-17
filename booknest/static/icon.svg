@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- BookNest app icon: an open ledger book on a green tile. The book sits
+       inside the middle 80% so the "maskable" version can be cropped to a
+       circle or squircle by the phone without cutting it off. -->
+  <rect width="512" height="512" rx="112" fill="#2f7d5b"/>
+  <path d="M256 168c-36-26-86-34-136-30v200c50-4 100 4 136 30z" fill="#fff"/>
+  <path d="M256 168c36-26 86-34 136-30v200c-50-4-100 4-136 30z" fill="#e3f2ea"/>
+  <path d="M152 196h72M152 230h72M152 264h56M288 196h72M288 230h72M288 264h56" stroke="#2f7d5b" stroke-width="12" stroke-linecap="round"/>
+  <path d="M120 362c40-10 96-8 136 20 40-28 96-30 136-20" fill="none" stroke="#fff" stroke-width="14" stroke-linecap="round"/>
+</svg>

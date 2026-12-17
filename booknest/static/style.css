@@ -127,6 +127,10 @@ button.danger { background: var(--danger); }
 @keyframes rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) { .msg, .typing span { animation: none; } .chat { scroll-behavior: auto; } }
 
+/* Offline banner */
+.offline { position: sticky; top: 0; z-index: 4; background: var(--warn); color: #fff; padding: 8px 14px;
+  border-radius: 8px; margin-bottom: 14px; font-weight: 600; }
+
 /* Time tracking */
 .timer-chip { background: var(--accent); color: #fff; border: 0; border-radius: 16px; font-variant-numeric: tabular-nums;
   animation: pulse 2s infinite; }
