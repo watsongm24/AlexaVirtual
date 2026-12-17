@@ -58,6 +58,20 @@ lg.import_bank_csv(cid, f"""Date,Description,Amount
 {d(1)},Venmo transfer from J Smith,250.00
 """, A("1000"))
 
+# An estimate waiting for the customer's answer
+lg.create_estimate(cid, river, d(4), (date.today() + timedelta(days=26)).isoformat(),
+                   [{"item_id": page, "quantity": 3}, {"description": "Photography (half day)", "unit_price": "600"}])
+
+# A recurring expense: creates one transaction per month automatically
+lg.create_recurring(cid, "transaction", "Web hosting", "monthly", d(150),
+                    {"description": "Web hosting", "amount": -2_900,
+                     "bank_account_id": A("2000"), "category_account_id": A("6500")})
+lg.run_recurring(cid)
+
+# Monthly budgets
+for code, monthly in [("6000", 35_000), ("6400", 180_000), ("6500", 8_000), ("4000", 300_000)]:
+    lg.set_budget(cid, A(code), monthly)
+
 # Reconcile checking through ~2 months ago, so the reconcile screen has history
 info = lg.reconcile_start(cid, A("1000"), d(60))
 lg.reconcile_finish(cid, A("1000"), d(60), info["beginning_balance"] + sum(l["amount"] for l in info["lines"]),

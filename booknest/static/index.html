@@ -17,13 +17,17 @@
       <a data-view="dashboard" class="active">Dashboard</a>
       <a data-view="transactions">Transactions</a>
       <a data-view="review">Review queue <span id="reviewBadge" class="badge"></span></a>
+      <a data-view="estimates">Estimates</a>
       <a data-view="invoices">Invoices &amp; customers</a>
       <a data-view="products">Products &amp; services</a>
       <a data-view="bills">Bills &amp; vendors</a>
+      <a data-view="recurring">Recurring</a>
       <a data-view="reconcile">Reconcile</a>
       <a data-view="accounts">Chart of accounts</a>
+      <a data-view="budgets">Budgets</a>
       <a data-view="reports">Reports</a>
       <a data-view="ask">Ask your books ✨</a>
+      <a data-view="settings">Settings &amp; audit log</a>
     </nav>
     <a href="/api/backup" class="small muted" style="text-align:center">⬇ Download backup</a>
     <button class="ghost small" id="themeToggle">🌙 Dark mode</button>
@@ -46,6 +50,24 @@
       <div class="row" style="margin-top:12px">
         <button type="button" class="ghost" onclick="this.closest('dialog').close()">Cancel</button>
         <button>Save payment</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Pop-up for editing a transaction -->
+  <dialog id="editDialog" style="width:620px">
+    <form id="editForm">
+      <h2>Edit transaction</h2>
+      <div class="row"><input type="date" name="date" id="eDate" required style="flex:0 0 170px">
+        <input name="description" id="eDesc" required></div>
+      <div id="eLines"></div>
+      <div class="row" style="justify-content:space-between">
+        <button type="button" class="ghost small" id="addELine" style="flex:0 0 auto">+ Line</button>
+        <span id="eDiff" class="small" style="flex:0 0 auto"></span>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button type="button" class="ghost" onclick="this.closest('dialog').close()">Cancel</button>
+        <button>Save changes</button>
       </div>
     </form>
   </dialog>

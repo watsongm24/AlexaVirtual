@@ -14,11 +14,13 @@ KEY IDEA - money is stored as INTEGER CENTS, never floats.
     for accounting. $12.34 is stored as the integer 1234.
 """
 
+import calendar
 import csv
 import io
+import json
 import re
 import sqlite3
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 # ---------------------------------------------------------------------------
@@ -203,6 +205,58 @@ CREATE TABLE IF NOT EXISTS reconciliations (
     created_at        TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Estimates (quotes). They are NOT accounting entries: nothing is owed until
+-- the customer accepts and you turn the estimate into an invoice.
+CREATE TABLE IF NOT EXISTS estimates (
+    id          INTEGER PRIMARY KEY,
+    company_id  INTEGER NOT NULL REFERENCES companies(id),
+    customer_id INTEGER NOT NULL REFERENCES customers(id),
+    number      TEXT NOT NULL,
+    issue_date  TEXT NOT NULL,
+    expiry_date TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'open',   -- open | declined | invoiced
+    tax_rate    TEXT NOT NULL DEFAULT '0',
+    subtotal    INTEGER NOT NULL,
+    tax         INTEGER NOT NULL,
+    total       INTEGER NOT NULL,
+    items_json  TEXT NOT NULL,                  -- the line items, re-used when invoicing
+    invoice_id  INTEGER REFERENCES invoices(id)
+);
+
+-- Things that repeat: rent every month, a retainer invoice every quarter...
+-- `template` is JSON describing what to create each time.
+CREATE TABLE IF NOT EXISTS recurring (
+    id          INTEGER PRIMARY KEY,
+    company_id  INTEGER NOT NULL REFERENCES companies(id),
+    kind        TEXT NOT NULL CHECK (kind IN ('transaction', 'invoice')),
+    name        TEXT NOT NULL,
+    frequency   TEXT NOT NULL CHECK (frequency IN ('weekly','monthly','quarterly','yearly')),
+    start_date  TEXT NOT NULL,
+    end_date    TEXT,                 -- NULL = forever
+    runs_done   INTEGER NOT NULL DEFAULT 0,
+    next_date   TEXT NOT NULL,
+    active      INTEGER NOT NULL DEFAULT 1,
+    last_error  TEXT,
+    template    TEXT NOT NULL
+);
+
+-- A monthly budget per income or expense account.
+CREATE TABLE IF NOT EXISTS budgets (
+    company_id  INTEGER NOT NULL REFERENCES companies(id),
+    account_id  INTEGER NOT NULL REFERENCES accounts(id),
+    monthly     INTEGER NOT NULL,     -- cents per month
+    PRIMARY KEY (company_id, account_id)
+);
+
+-- Who changed what, and when. Rows are only ever added, never edited.
+CREATE TABLE IF NOT EXISTS audit_log (
+    id          INTEGER PRIMARY KEY,
+    company_id  INTEGER NOT NULL REFERENCES companies(id),
+    at          TEXT NOT NULL DEFAULT (datetime('now')),
+    action      TEXT NOT NULL,
+    detail      TEXT NOT NULL
+);
+
 -- "If a bank description contains X, file it under account Y."
 CREATE TABLE IF NOT EXISTS rules (
     id          INTEGER PRIMARY KEY,
@@ -224,7 +278,27 @@ MIGRATIONS = [
     ("bills", "paid", "INTEGER NOT NULL DEFAULT 0",
      "UPDATE bills SET paid = total WHERE status = 'paid'"),
     ("lines", "reconciliation_id", "INTEGER REFERENCES reconciliations(id)", None),
+    # Books are "closed" through this date: nothing on or before it can change.
+    ("companies", "lock_date", "TEXT", None),
 ]
+
+FREQUENCY_MONTHS = {"monthly": 1, "quarterly": 3, "yearly": 12}
+
+
+def add_months(d: date, months: int) -> date:
+    """Same day N months later, clamped to the month's last day (Jan 31 -> Feb 28)."""
+    m = d.month - 1 + months
+    y, m = d.year + m // 12, m % 12 + 1
+    return date(y, m, min(d.day, calendar.monthrange(y, m)[1]))
+
+
+def nth_occurrence(start: str, frequency: str, n: int) -> str:
+    """The n-th date (0 = start) of a schedule. Always counted from the start
+    date, so Jan 31 monthly gives Feb 28, Mar 31, Apr 30... with no drift."""
+    d = date.fromisoformat(start)
+    if frequency == "weekly":
+        return (d + timedelta(weeks=n)).isoformat()
+    return add_months(d, FREQUENCY_MONTHS[frequency] * n).isoformat()
 
 
 class LedgerError(ValueError):
@@ -323,6 +397,46 @@ class Ledger:
         if not self._one("SELECT id FROM accounts WHERE id=? AND company_id=?", (account_id, company_id)):
             raise LedgerError(f"Account {account_id} does not belong to this company")
 
+    # ----------------------------------------------------- closing date + audit
+    def _log(self, company_id, action, detail):
+        """Append to the audit log (call inside an open `with self.db:` or alone)."""
+        self.db.execute("INSERT INTO audit_log (company_id, action, detail) VALUES (?,?,?)",
+                        (company_id, action, detail))
+
+    def audit_log(self, company_id, limit=300):
+        return self._rows("SELECT * FROM audit_log WHERE company_id=? ORDER BY id DESC LIMIT ?",
+                          (company_id, limit))
+
+    def get_lock_date(self, company_id):
+        row = self._one("SELECT lock_date FROM companies WHERE id=?", (company_id,))
+        return row["lock_date"] if row else None
+
+    def set_lock_date(self, company_id, lock_date):
+        """Close the books through `lock_date` (or reopen them with None).
+        Accountants do this after filing taxes so last year can't change by accident."""
+        if lock_date:
+            date.fromisoformat(lock_date)
+        with self.db:
+            self.db.execute("UPDATE companies SET lock_date=? WHERE id=?", (lock_date or None, company_id))
+            self._log(company_id, "close books", f"Books closed through {lock_date}" if lock_date else "Books reopened")
+
+    def _check_open(self, company_id, txn_date):
+        lock = self.get_lock_date(company_id)
+        if lock and txn_date <= lock:
+            raise LedgerError(f"The books are closed through {lock}. Change the closing date in Settings to edit this period.")
+
+    def _validate_lines(self, company_id, lines):
+        """The rules every journal entry must follow."""
+        if len(lines) < 2:
+            raise LedgerError("A transaction needs at least two lines")
+        if any(amt == 0 for _, amt in lines):
+            raise LedgerError("Lines cannot be zero")
+        total = sum(amt for _, amt in lines)
+        if total != 0:
+            raise LedgerError(f"Debits and credits differ by {fmt(total)}")
+        for account_id, _ in lines:
+            self._check_account(company_id, account_id)
+
     # ------------------------------------------------------------- transactions
     def post(self, company_id, txn_date, description, lines, *, reviewed=True,
              source="manual", invoice_id=None) -> int:
@@ -333,15 +447,8 @@ class Ledger:
                of double-entry bookkeeping.
         """
         date.fromisoformat(txn_date)  # raises ValueError on a bad date
-        if len(lines) < 2:
-            raise LedgerError("A transaction needs at least two lines")
-        if any(amt == 0 for _, amt in lines):
-            raise LedgerError("Lines cannot be zero")
-        total = sum(amt for _, amt in lines)
-        if total != 0:
-            raise LedgerError(f"Debits and credits differ by {fmt(total)}")
-        for account_id, _ in lines:
-            self._check_account(company_id, account_id)
+        self._check_open(company_id, txn_date)
+        self._validate_lines(company_id, lines)
 
         with self.db:
             tid = self.db.execute(
@@ -354,7 +461,32 @@ class Ledger:
                 "INSERT INTO lines (transaction_id, account_id, amount) VALUES (?,?,?)",
                 [(tid, a, amt) for a, amt in lines],
             )
+            self._log(company_id, "add", f"{txn_date} {description.strip()} "
+                      f"({fmt(sum(a for _, a in lines if a > 0))}, {source})")
         return tid
+
+    def update_transaction(self, company_id, txn_id, txn_date, description, lines):
+        """Edit a manual or imported transaction: new date, description and lines.
+        Invoice/bill entries are changed through their invoice or bill instead."""
+        txn = self._one("SELECT * FROM transactions WHERE id=? AND company_id=?", (txn_id, company_id))
+        if not txn:
+            raise LedgerError("Transaction not found")
+        if txn["source"] not in ("manual", "import"):
+            raise LedgerError("Invoice and bill entries can't be edited here")
+        if self._one("SELECT id FROM lines WHERE transaction_id=? AND reconciliation_id IS NOT NULL", (txn_id,)):
+            raise LedgerError("This transaction was reconciled and can't be edited")
+        date.fromisoformat(txn_date)
+        self._check_open(company_id, txn["date"])   # can't move it OUT of a closed period
+        self._check_open(company_id, txn_date)      # ...or INTO one
+        self._validate_lines(company_id, lines)
+        with self.db:
+            self.db.execute("UPDATE transactions SET date=?, description=?, reviewed=1 WHERE id=?",
+                            (txn_date, description.strip() or "(no description)", txn_id))
+            self.db.execute("DELETE FROM lines WHERE transaction_id=?", (txn_id,))
+            self.db.executemany("INSERT INTO lines (transaction_id, account_id, amount) VALUES (?,?,?)",
+                                [(txn_id, a, amt) for a, amt in lines])
+            self._log(company_id, "edit", f"#{txn_id} was '{txn['date']} {txn['description']}', "
+                      f"now '{txn_date} {description.strip()}'")
 
     def simple_entry(self, company_id, txn_date, description, amount_cents,
                      bank_account_id, category_account_id, **kw):
@@ -418,6 +550,7 @@ class Ledger:
                 WHERE l.transaction_id=?""", (txn_id,))
         # The "category" line is the income/expense one (or the 2nd line as fallback)
         target = next((l for l in lines if l["type"] in ("income", "expense")), lines[-1])
+        self._check_open(company_id, txn["date"])
         with self.db:
             self.db.execute("UPDATE lines SET account_id=? WHERE id=?", (new_account_id, target["id"]))
             self.db.execute("UPDATE transactions SET reviewed=1 WHERE id=?", (txn_id,))
@@ -425,6 +558,9 @@ class Ledger:
     def delete_transaction(self, company_id, txn_id):
         if self._one("SELECT id FROM lines WHERE transaction_id=? AND reconciliation_id IS NOT NULL", (txn_id,)):
             raise LedgerError("This transaction was reconciled and can't be deleted")
+        txn = self._one("SELECT * FROM transactions WHERE id=? AND company_id=?", (txn_id, company_id))
+        if txn:
+            self._check_open(company_id, txn["date"])
         with self.db:
             cur = self.db.execute(
                 """DELETE FROM transactions WHERE id=? AND company_id=? AND invoice_id IS NULL
@@ -432,6 +568,8 @@ class Ledger:
                 (txn_id, company_id))
         if cur.rowcount == 0:
             raise LedgerError("Transaction not found (invoice/bill entries can't be deleted directly)")
+        with self.db:
+            self._log(company_id, "delete", f"#{txn_id} {txn['date']} {txn['description']}")
 
     # -------------------------------------------------------------------- rules
     def add_rule(self, company_id, keyword, account_id):
@@ -608,8 +746,42 @@ class Ledger:
         """
         if not self._one("SELECT id FROM customers WHERE id=? AND company_id=?", (customer_id, company_id)):
             raise LedgerError("Customer not found")
+        date.fromisoformat(issue_date)
+        self._check_open(company_id, issue_date)   # check BEFORE saving anything
+        clean, credits, rate, subtotal, tax, total = self._price_items(
+            company_id, items, tax_rate, income_account_code)
+
+        count = self._one("SELECT COUNT(*) AS n FROM invoices WHERE company_id=?", (company_id,))["n"]
+        number = f"INV-{1001 + count}"
+        ar = self.account_by_code(company_id, "1200")["id"]
+
+        with self.db:
+            inv_id = self.db.execute(
+                """INSERT INTO invoices (company_id, customer_id, number, issue_date, due_date,
+                                         subtotal, tax_rate, tax, total)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (company_id, customer_id, number, issue_date, due_date,
+                 subtotal, str(rate), tax, total)).lastrowid
+            self.db.executemany(
+                """INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, amount, item_id)
+                   VALUES (?,?,?,?,?,?)""", [(inv_id, *c) for c in clean])
+
+        lines = [(ar, total)] + [(acct, -amt) for acct, amt in credits.items() if amt]
+        if tax:
+            lines.append((self.account_by_code(company_id, "2200")["id"], -tax))
+        self.post(company_id, issue_date, f"Invoice {number}", lines,
+                  source="invoice", invoice_id=inv_id)
+        return inv_id
+
+    def _price_items(self, company_id, items, tax_rate="0", income_account_code="4100"):
+        """Turn raw line items into priced rows. Shared by invoices and estimates.
+
+        Returns (rows, credits, rate, subtotal, tax, total) where
+          rows    = [(description, quantity, unit_price, amount, item_id), ...]
+          credits = {income_account_id: cents}
+        """
         if not items:
-            raise LedgerError("An invoice needs at least one line item")
+            raise LedgerError("Add at least one line item")
         rate = Decimal(str(tax_rate or "0"))
         if rate < 0 or rate > 100:
             raise LedgerError("Tax rate must be between 0 and 100")
@@ -641,31 +813,61 @@ class Ledger:
 
         subtotal = sum(c[3] for c in clean)
         if subtotal <= 0:
-            raise LedgerError("Invoice total must be positive")
+            raise LedgerError("Total must be positive")
         tax = int((subtotal * rate / 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-        total = subtotal + tax
+        return clean, credits, rate, subtotal, tax, subtotal + tax
 
-        count = self._one("SELECT COUNT(*) AS n FROM invoices WHERE company_id=?", (company_id,))["n"]
-        number = f"INV-{1001 + count}"
-        ar = self.account_by_code(company_id, "1200")["id"]
-
+    # ---------------------------------------------------------------- estimates
+    def create_estimate(self, company_id, customer_id, issue_date, expiry_date, items, tax_rate="0"):
+        if not self._one("SELECT id FROM customers WHERE id=? AND company_id=?", (customer_id, company_id)):
+            raise LedgerError("Customer not found")
+        date.fromisoformat(issue_date)
+        _, _, rate, subtotal, tax, total = self._price_items(company_id, items, tax_rate)
+        count = self._one("SELECT COUNT(*) AS n FROM estimates WHERE company_id=?", (company_id,))["n"]
         with self.db:
-            inv_id = self.db.execute(
-                """INSERT INTO invoices (company_id, customer_id, number, issue_date, due_date,
-                                         subtotal, tax_rate, tax, total)
-                   VALUES (?,?,?,?,?,?,?,?,?)""",
-                (company_id, customer_id, number, issue_date, due_date,
-                 subtotal, str(rate), tax, total)).lastrowid
-            self.db.executemany(
-                """INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, amount, item_id)
-                   VALUES (?,?,?,?,?,?)""", [(inv_id, *c) for c in clean])
+            eid = self.db.execute(
+                """INSERT INTO estimates (company_id, customer_id, number, issue_date, expiry_date,
+                                          tax_rate, subtotal, tax, total, items_json)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (company_id, customer_id, f"EST-{1001 + count}", issue_date, expiry_date,
+                 str(rate), subtotal, tax, total, json.dumps(items))).lastrowid
+            self._log(company_id, "estimate", f"EST-{1001 + count} for {fmt(total)}")
+        return eid
 
-        lines = [(ar, total)] + [(acct, -amt) for acct, amt in credits.items() if amt]
-        if tax:
-            lines.append((self.account_by_code(company_id, "2200")["id"], -tax))
-        self.post(company_id, issue_date, f"Invoice {number}", lines,
-                  source="invoice", invoice_id=inv_id)
-        return inv_id
+    def list_estimates(self, company_id):
+        rows = self._rows(
+            """SELECT e.*, c.name AS customer_name, i.number AS invoice_number FROM estimates e
+                 JOIN customers c ON c.id=e.customer_id
+                 LEFT JOIN invoices i ON i.id=e.invoice_id
+                WHERE e.company_id=? ORDER BY e.issue_date DESC, e.id DESC""", (company_id,))
+        today = date.today().isoformat()
+        for r in rows:
+            r["items"] = json.loads(r.pop("items_json"))
+            r["expired"] = r["status"] == "open" and r["expiry_date"] < today
+        return rows
+
+    def set_estimate_status(self, company_id, estimate_id, status):
+        if status not in ("open", "declined"):
+            raise LedgerError("Status must be open or declined")
+        with self.db:
+            cur = self.db.execute(
+                "UPDATE estimates SET status=? WHERE id=? AND company_id=? AND status != 'invoiced'",
+                (status, estimate_id, company_id))
+        if cur.rowcount == 0:
+            raise LedgerError("Estimate not found or already invoiced")
+
+    def convert_estimate(self, company_id, estimate_id, issue_date, due_date):
+        """Customer said yes: create a real invoice from the estimate's lines."""
+        est = self._one("SELECT * FROM estimates WHERE id=? AND company_id=?", (estimate_id, company_id))
+        if not est:
+            raise LedgerError("Estimate not found")
+        if est["status"] == "invoiced":
+            raise LedgerError("This estimate was already turned into an invoice")
+        inv = self.create_invoice(company_id, est["customer_id"], issue_date, due_date,
+                                  json.loads(est["items_json"]), tax_rate=est["tax_rate"])
+        with self.db:
+            self.db.execute("UPDATE estimates SET status='invoiced', invoice_id=? WHERE id=?", (inv, estimate_id))
+        return inv
 
     def pay_invoice(self, company_id, invoice_id, pay_date, deposit_account_id, amount=None):
         """Record a full or PARTIAL payment: Debit Checking, Credit Accounts Receivable.
@@ -739,6 +941,8 @@ class Ledger:
         if amount_cents <= 0:
             raise LedgerError("Bill amount must be positive")
         self._check_account(company_id, expense_account_id)
+        date.fromisoformat(bill_date)
+        self._check_open(company_id, bill_date)    # check BEFORE saving anything
         ap = self.account_by_code(company_id, "2100")["id"]
         with self.db:
             bill_id = self.db.execute(
@@ -823,6 +1027,8 @@ class Ledger:
                    VALUES (?,?,?,?)""", (company_id, account_id, statement_date, statement_balance)).lastrowid
             self.db.executemany("UPDATE lines SET reconciliation_id=? WHERE id=?",
                                 [(rid, i) for i in line_ids])
+            self._log(company_id, "reconcile", f"{info['account']['name']} through {statement_date}: "
+                      f"{len(line_ids)} items, balance {fmt(statement_balance)}")
         return rid
 
     def list_reconciliations(self, company_id):
@@ -831,6 +1037,175 @@ class Ledger:
                       (SELECT COUNT(*) FROM lines l WHERE l.reconciliation_id=r.id) AS items
                  FROM reconciliations r JOIN accounts a ON a.id=r.account_id
                 WHERE r.company_id=? ORDER BY r.statement_date DESC, r.id DESC""", (company_id,))
+
+    # ---------------------------------------------------------------- recurring
+    def create_recurring(self, company_id, kind, name, frequency, start_date, template, end_date=None):
+        """Schedule something to repeat.
+
+        kind='transaction' template: {description, amount (cents), bank_account_id, category_account_id}
+        kind='invoice'     template: {customer_id, items, tax_rate, due_days}
+        """
+        if kind not in ("transaction", "invoice"):
+            raise LedgerError("kind must be transaction or invoice")
+        if frequency not in ("weekly", "monthly", "quarterly", "yearly"):
+            raise LedgerError("Unknown frequency")
+        if not name.strip():
+            raise LedgerError("Name is required")
+        date.fromisoformat(start_date)
+        if end_date:
+            date.fromisoformat(end_date)
+        # Validate now, so mistakes show up immediately rather than on the next run
+        if kind == "transaction":
+            if not template.get("amount"):
+                raise LedgerError("Amount is required")
+            self._check_account(company_id, int(template["bank_account_id"]))
+            self._check_account(company_id, int(template["category_account_id"]))
+        else:
+            if not self._one("SELECT id FROM customers WHERE id=? AND company_id=?",
+                             (int(template["customer_id"]), company_id)):
+                raise LedgerError("Customer not found")
+            self._price_items(company_id, template.get("items"), template.get("tax_rate", "0"))
+        with self.db:
+            return self.db.execute(
+                """INSERT INTO recurring (company_id, kind, name, frequency, start_date, end_date, next_date, template)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (company_id, kind, name.strip(), frequency, start_date, end_date or None,
+                 start_date, json.dumps(template))).lastrowid
+
+    def list_recurring(self, company_id):
+        rows = self._rows("SELECT * FROM recurring WHERE company_id=? ORDER BY active DESC, next_date",
+                          (company_id,))
+        for r in rows:
+            r["template"] = json.loads(r["template"])
+        return rows
+
+    def set_recurring_active(self, company_id, rec_id, active):
+        with self.db:
+            self.db.execute("UPDATE recurring SET active=?, last_error=NULL WHERE id=? AND company_id=?",
+                            (int(bool(active)), rec_id, company_id))
+
+    def delete_recurring(self, company_id, rec_id):
+        with self.db:
+            self.db.execute("DELETE FROM recurring WHERE id=? AND company_id=?", (rec_id, company_id))
+
+    def run_recurring(self, company_id, up_to=None, max_per_schedule=120):
+        """Create everything that has come due (including missed ones if the
+        app wasn't opened for a while). Safe to call as often as you like."""
+        up_to = up_to or date.today().isoformat()
+        created = 0
+        for r in self.list_recurring(company_id):
+            if not r["active"]:
+                continue
+            t, runs, nxt = r["template"], r["runs_done"], r["next_date"]
+            error = None
+            for _ in range(max_per_schedule):
+                if nxt > up_to or (r["end_date"] and nxt > r["end_date"]):
+                    break
+                try:
+                    if r["kind"] == "transaction":
+                        self.simple_entry(company_id, nxt, t["description"], int(t["amount"]),
+                                          int(t["bank_account_id"]), int(t["category_account_id"]),
+                                          source="manual")
+                    else:
+                        due = (date.fromisoformat(nxt) + timedelta(days=int(t.get("due_days", 30)))).isoformat()
+                        self.create_invoice(company_id, int(t["customer_id"]), nxt, due,
+                                            t["items"], tax_rate=t.get("tax_rate", "0"))
+                except (LedgerError, ValueError) as exc:
+                    error = str(exc)    # pause the schedule and show why
+                    break
+                runs += 1
+                created += 1
+                nxt = nth_occurrence(r["start_date"], r["frequency"], runs)
+            finished = bool(r["end_date"] and nxt > r["end_date"])
+            with self.db:
+                self.db.execute(
+                    "UPDATE recurring SET runs_done=?, next_date=?, active=?, last_error=? WHERE id=?",
+                    (runs, nxt, int(not (error or finished)), error, r["id"]))
+        return created
+
+    # ------------------------------------------------------------------ budgets
+    def set_budget(self, company_id, account_id, monthly_cents):
+        """Set (or clear, with 0) the monthly budget for an income/expense account."""
+        acct = self._one("SELECT * FROM accounts WHERE id=? AND company_id=?", (account_id, company_id))
+        if not acct or acct["type"] not in ("income", "expense"):
+            raise LedgerError("Budgets are for income and expense accounts")
+        if monthly_cents < 0:
+            raise LedgerError("Budget can't be negative")
+        with self.db:
+            if monthly_cents == 0:
+                self.db.execute("DELETE FROM budgets WHERE company_id=? AND account_id=?", (company_id, account_id))
+            else:
+                self.db.execute(
+                    """INSERT INTO budgets (company_id, account_id, monthly) VALUES (?,?,?)
+                       ON CONFLICT (company_id, account_id) DO UPDATE SET monthly=excluded.monthly""",
+                    (company_id, account_id, monthly_cents))
+
+    def budget_vs_actual(self, company_id, start, end):
+        """Budget for the period = monthly budget x number of months touched."""
+        s, e = date.fromisoformat(start), date.fromisoformat(end)
+        months = (e.year - s.year) * 12 + e.month - s.month + 1
+        budgets = {b["account_id"]: b["monthly"] for b in
+                   self._rows("SELECT * FROM budgets WHERE company_id=?", (company_id,))}
+        rows = []
+        for r in self._balances(company_id, start, end):
+            if r["type"] not in ("income", "expense") or (r["id"] not in budgets and not r["balance"]):
+                continue
+            budget = budgets.get(r["id"], 0) * months
+            diff = r["balance"] - budget
+            # "Good" means earning MORE than planned, or spending LESS
+            good = diff >= 0 if r["type"] == "income" else diff <= 0
+            rows.append({"account_id": r["id"], "code": r["code"], "name": r["name"], "type": r["type"],
+                         "monthly": budgets.get(r["id"], 0), "budget": budget, "actual": r["balance"],
+                         "difference": diff, "on_track": good,
+                         "percent": round(r["balance"] * 100 / budget) if budget else None})
+        return {"start": start, "end": end, "months": months, "rows": rows}
+
+    # ---------------------------------------------------------------- cash flow
+    def cash_flow(self, company_id, start, end):
+        """Where cash came from and went to (direct method).
+
+        Cash accounts = asset accounts numbered below 1200 (Checking, Savings...).
+        For every transaction that touches cash, each NON-cash line shows what
+        the cash was for: since entries balance, cash moved = -(that line).
+        Moving money between two cash accounts nets to zero and isn't shown.
+        """
+        cash_ids = {a["id"] for a in self.list_accounts(company_id) if a["type"] == "asset" and a["code"] < "1200"}
+        if not cash_ids:
+            raise LedgerError("No cash accounts found")
+        marks = ",".join("?" * len(cash_ids))
+        rows = self._rows(
+            f"""SELECT a.id, a.code, a.name, a.type, -SUM(l.amount) AS cash
+                  FROM lines l
+                  JOIN transactions t ON t.id = l.transaction_id
+                  JOIN accounts a ON a.id = l.account_id
+                 WHERE t.company_id=? AND t.date BETWEEN ? AND ?
+                   AND l.account_id NOT IN ({marks})
+                   AND l.transaction_id IN (SELECT transaction_id FROM lines WHERE account_id IN ({marks}))
+                 GROUP BY a.id HAVING cash != 0 ORDER BY a.code""",
+            [company_id, start, end, *cash_ids, *cash_ids])
+
+        def section(r):
+            if r["type"] in ("income", "expense") or r["code"] in ("1200", "2000", "2100", "2200"):
+                return "operating"      # day-to-day business
+            if r["type"] == "asset":
+                return "investing"      # equipment and other long-term things
+            return "financing"          # owner money, loans
+
+        out = {k: [] for k in ("operating", "investing", "financing")}
+        for r in rows:
+            out[section(r)].append(r)
+
+        def cash_on(day):
+            return self._one(
+                f"""SELECT COALESCE(SUM(l.amount),0) AS s FROM lines l JOIN transactions t ON t.id=l.transaction_id
+                     WHERE l.account_id IN ({marks}) AND t.date <= ?""", [*cash_ids, day])["s"]
+
+        opening = cash_on((date.fromisoformat(start) - timedelta(days=1)).isoformat())
+        closing = cash_on(end)
+        totals = {k: sum(r["cash"] for r in v) for k, v in out.items()}
+        net = sum(totals.values())
+        return {"start": start, "end": end, **out, "totals": totals, "net_change": net,
+                "opening_cash": opening, "closing_cash": closing, "balanced": opening + net == closing}
 
     # ------------------------------------------------------------------ reports
     def _balances(self, company_id, start=None, end=None):

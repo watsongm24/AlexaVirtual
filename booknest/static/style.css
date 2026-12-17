@@ -97,3 +97,9 @@ dialog label { display: flex; flex-direction: column; gap: 3px; margin-bottom: 8
 .totals-box { text-align: right; margin: 6px 0 10px; } .totals-box div { font-variant-numeric: tabular-nums; }
 a { color: var(--accent); }
 @media print { .sidebar, form, button { display: none !important; } main { padding: 0; } .card { border: 0; } }
+
+/* Budget progress bars */
+.meter { height: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; min-width: 120px; }
+.meter > div { height: 100%; background: var(--income); }
+.meter.over > div { background: var(--danger); }
+.section-title td { padding-top: 14px; font-weight: 700; }

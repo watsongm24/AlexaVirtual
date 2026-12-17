@@ -16,9 +16,14 @@ bills). All code here is original.
 - **Journal entries** for transfers and corrections, with a live debits = credits check
 - **Transaction search** by text, date range and account
 - **Invoices & customers**: products & services, **sales tax**, **partial payments**, a **printable invoice / PDF**, and overdue tracking
+- **Estimates (quotes)** that turn into invoices with one click
 - **Bills & vendors**, with partial payments
+- **Recurring transactions & invoices** (weekly, monthly, quarterly, yearly). Anything that came due while the app was closed is created when you next open it.
+- **Budgets**: a monthly amount per income/expense account, with progress bars
+- **Edit transactions** in a pop-up with a live balance check
 - **Bank reconciliation**: tick items off your statement until the difference is $0.00. Reconciled entries are then locked so they can't be deleted.
-- **Reports**: Profit & Loss, Balance Sheet, **receivables & payables aging**, Trial Balance, and a CSV export for your accountant
+- **Reports**: Profit & Loss, Balance Sheet, **Cash Flow**, **Budget vs. Actual**, receivables & payables aging, Trial Balance, and a CSV export for your accountant
+- **Close the books** through a date so past periods can't be changed, plus an **audit log** of every change
 - **One-click backup** of the whole database
 - **Dark/light mode**
 - **Optional AI (Claude)**: suggests categories for imported transactions (you still confirm them) and answers questions about your books in plain English

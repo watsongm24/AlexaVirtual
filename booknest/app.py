@@ -101,14 +101,24 @@ def create_transaction(cid):
     """
     b = body()
     if "lines" in b:
-        lines = [(int(l["account_id"]),
-                  to_cents(l.get("debit") or 0) - to_cents(l.get("credit") or 0))
-                 for l in b["lines"]]
-        tid = ledger.post(cid, b["date"], b["description"], lines)
+        tid = ledger.post(cid, b["date"], b["description"], journal_lines(b["lines"]))
     else:
         tid = ledger.simple_entry(cid, b["date"], b["description"], to_cents(b["amount"]),
                                   int(b["bank_account_id"]), int(b["category_account_id"]))
     return jsonify({"id": tid})
+
+
+def journal_lines(raw):
+    """[{account_id, debit, credit}, ...] from the browser -> [(account_id, cents)]"""
+    return [(int(l["account_id"]), to_cents(l.get("debit") or 0) - to_cents(l.get("credit") or 0))
+            for l in raw if l.get("debit") or l.get("credit")]
+
+
+@app.put("/api/<int:cid>/transactions/<int:tid>")
+def update_transaction(cid, tid):
+    b = body()
+    ledger.update_transaction(cid, tid, b["date"], b["description"], journal_lines(b["lines"]))
+    return jsonify({"ok": True})
 
 
 @app.post("/api/<int:cid>/transactions/<int:tid>/categorize")
@@ -227,6 +237,89 @@ def create_item(cid):
                                              int(b["income_account_id"]), b.get("description", ""))})
 
 
+# -------------------------------------------------------------------- estimates
+@app.get("/api/<int:cid>/estimates")
+def estimates(cid):
+    return jsonify(ledger.list_estimates(cid))
+
+
+@app.post("/api/<int:cid>/estimates")
+def create_estimate(cid):
+    b = body()
+    return jsonify({"id": ledger.create_estimate(cid, int(b["customer_id"]), b["issue_date"], b["expiry_date"],
+                                                 b["items"], tax_rate=b.get("tax_rate") or "0")})
+
+
+@app.post("/api/<int:cid>/estimates/<int:eid>/status")
+def estimate_status(cid, eid):
+    ledger.set_estimate_status(cid, eid, body()["status"])
+    return jsonify({"ok": True})
+
+
+@app.post("/api/<int:cid>/estimates/<int:eid>/invoice")
+def convert_estimate(cid, eid):
+    b = body()
+    today = date.today()
+    inv = ledger.convert_estimate(cid, eid, b.get("issue_date") or today.isoformat(),
+                                  b.get("due_date") or date.fromordinal(today.toordinal() + 30).isoformat())
+    return jsonify({"id": inv})
+
+
+# -------------------------------------------------------------------- recurring
+@app.get("/api/<int:cid>/recurring")
+def recurring(cid):
+    return jsonify(ledger.list_recurring(cid))
+
+
+@app.post("/api/<int:cid>/recurring")
+def create_recurring(cid):
+    b = body()
+    template = dict(b["template"])
+    if b["kind"] == "transaction":
+        template["amount"] = to_cents(template["amount"])   # store cents, like everything else
+    rid = ledger.create_recurring(cid, b["kind"], b["name"], b["frequency"], b["start_date"],
+                                  template, end_date=b.get("end_date") or None)
+    return jsonify({"id": rid, "created": ledger.run_recurring(cid)})
+
+
+@app.post("/api/<int:cid>/recurring/run")
+def run_recurring(cid):
+    """The browser calls this when the app opens, so due items appear automatically."""
+    return jsonify({"created": ledger.run_recurring(cid)})
+
+
+@app.post("/api/<int:cid>/recurring/<int:rid>/active")
+def recurring_active(cid, rid):
+    ledger.set_recurring_active(cid, rid, body()["active"])
+    return jsonify({"created": ledger.run_recurring(cid)})
+
+
+@app.delete("/api/<int:cid>/recurring/<int:rid>")
+def delete_recurring(cid, rid):
+    ledger.delete_recurring(cid, rid)
+    return jsonify({"ok": True})
+
+
+# ---------------------------------------------------------------------- budgets
+@app.post("/api/<int:cid>/budgets")
+def set_budget(cid):
+    b = body()
+    ledger.set_budget(cid, int(b["account_id"]), to_cents(b.get("monthly") or 0))
+    return jsonify({"ok": True})
+
+
+# --------------------------------------------------------- settings & audit log
+@app.get("/api/<int:cid>/settings")
+def settings(cid):
+    return jsonify({"lock_date": ledger.get_lock_date(cid), "audit_log": ledger.audit_log(cid)})
+
+
+@app.post("/api/<int:cid>/settings/lock")
+def set_lock(cid):
+    ledger.set_lock_date(cid, body().get("lock_date") or None)
+    return jsonify({"ok": True})
+
+
 # -------------------------------------------------------------- reconciliation
 @app.get("/api/<int:cid>/reconcile")
 def reconcile_start(cid):
@@ -265,6 +358,10 @@ def report(cid, name):
         return jsonify(ledger.trial_balance(cid, end))
     if name in ("receivable", "payable"):
         return jsonify(ledger.aging(cid, name, end))
+    if name == "cashflow":
+        return jsonify(ledger.cash_flow(cid, start, end))
+    if name == "budget":
+        return jsonify(ledger.budget_vs_actual(cid, start, end))
     return jsonify({"error": "Unknown report"}), 404
 
 
@@ -322,6 +419,8 @@ def ask(cid):
         "unpaid_invoices": [i for i in ledger.list_invoices(cid) if i["balance_due"] > 0],
         "unpaid_bills": [b for b in ledger.list_bills(cid) if b["balance_due"] > 0],
         "receivables_aging": ledger.aging(cid, "receivable"),
+        "cash_flow": ledger.cash_flow(cid, start, end),
+        "budget_vs_actual": ledger.budget_vs_actual(cid, start, end),
     }
     try:
         answer = ai.ask(body()["question"], context)
