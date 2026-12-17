@@ -51,6 +51,25 @@ lg.create_invoice(cid, acme, d(5), (date.today() + timedelta(days=25)).isoformat
 printer = lg.create_vendor(cid, "Print Shop Co")
 lg.create_bill(cid, printer, "PS-2231", d(10), (date.today() + timedelta(days=20)).isoformat(), 42_500, A("5000"))
 
+# Physical products with inventory tracking. Stock comes in at a cost, and
+# each sale moves that cost from Inventory to Cost of Goods Sold.
+tote = lg.create_item(cid, "Branded tote bag", 1_800, A("4000"), "Canvas tote with your logo",
+                      track_inventory=True, reorder_point=20)
+stickers = lg.create_item(cid, "Sticker pack", 500, A("4000"), "10 vinyl stickers",
+                          track_inventory=True, reorder_point=10)
+lg.receive_inventory(cid, stickers, d(90), 20, 120, A("3000"), "Stock owned before using BookNest")
+lg.receive_inventory(cid, tote, d(50), 40, 600, A("1000"), "Supplier order #881")
+lg.receive_inventory(cid, tote, d(20), 25, 700, A("2000"), "Supplier order #904")
+lg.create_invoice(cid, river, d(15), d(-15), [{"item_id": tote, "quantity": 12}, {"item_id": stickers, "quantity": 16}])
+
+# Business driving for the mileage deduction
+for days, miles, purpose, frm, to, rt in [
+        (70, "14.2", "Logo presentation", "Studio", "Acme Bakery", True),
+        (44, "8.5", "Photo shoot", "Studio", "Riverside Dental", True),
+        (30, "22", "Print shop proof check", "Studio", "Print Shop Co", False),
+        (6, "14.2", "Menu redesign kickoff", "Studio", "Acme Bakery", True)]:
+    lg.add_trip(cid, d(days), miles, purpose, frm, to, rt)
+
 # A freelance contractor (1099) who was paid this year, for the 1099 report.
 # Their bill goes to 6800 (Contractors) and is paid in full from checking.
 freelancer = lg.create_vendor(cid, "Jordan Lee (freelance illustrator)", "jordan@example.com", is_1099=True)

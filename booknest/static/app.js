@@ -82,7 +82,8 @@ const CATEGORIES = ["expense", "income", "equity"];  // expenses first: the most
 const bankAccounts = () => state.accounts.filter((a) =>
   (a.type === "asset" && a.code < "1200") || (a.type === "liability" && a.code === "2000"));
 
-const statusPill = (doc) => doc.status === "paid" ? `<span class="pill">Paid</span>`
+const statusPill = (doc) => doc.status === "void" ? `<span class="pill muted-pill">Void</span>`
+  : doc.status === "paid" ? `<span class="pill">Paid</span>`
   : doc.overdue ? `<span class="pill bad">Overdue</span>`
   : doc.status === "partial" ? `<span class="pill warn">Partly paid</span>`
   : `<span class="pill warn">Open</span>`;
@@ -118,6 +119,9 @@ const views = {
         ${stat("You owe vendors", d.payable)}
         ${stat("Net income (YTD)", d.ytd_net)}
       </div>
+      ${d.low_stock.length ? `<div class="card">📦 <strong>Running low:</strong>
+        ${d.low_stock.map((i) => `${esc(i.name)} (${i.qty_on_hand} left)`).join(", ")}
+        <button class="small" onclick="go('products')">Restock</button></div>` : ""}
       ${d.to_review ? `<div class="card">📥 <strong>${d.to_review}</strong> imported transaction(s) need review.
         <button class="small" onclick="go('review')">Review now</button></div>` : ""}
       <div class="card">
@@ -250,7 +254,9 @@ const views = {
           <td class="num">${money(i.total)}</td><td class="num">${money(i.balance_due)}</td>
           <td>${statusPill(i)}</td>
           <td style="white-space:nowrap">${i.balance_due > 0 ? `<button class="small" data-pay="invoice" data-id="${i.id}" data-due="${i.balance_due}" data-label="${esc(i.number)}">Receive payment</button>
-            <button class="small ghost" data-pay="credit" data-id="${i.id}" data-due="${i.balance_due}" data-label="${esc(i.number)}" title="Refund, discount or returned goods">Credit</button>` : ""}</td></tr>`).join("")}
+            <button class="small ghost" data-pay="credit" data-id="${i.id}" data-due="${i.balance_due}" data-label="${esc(i.number)}" title="Refund, discount or returned goods">Credit</button>` : ""}
+            ${i.overdue && i.customer_email ? `<a class="small" href="${reminderLink(i)}" title="Opens a reminder email in your mail app">✉ Remind</a>` : ""}
+            ${i.status !== "void" && !i.paid && !i.credited ? `<button class="small ghost" data-void="${i.id}" data-label="${esc(i.number)}" title="Cancel an invoice sent by mistake">Void</button>` : ""}</td></tr>`).join("")}
       </table></div>
       ${creditNotes.length ? `<div class="card"><h2>Credit notes</h2><table>
         <tr><th>#</th><th>Date</th><th>Invoice</th><th>Customer</th><th>Reason</th><th class="num">Amount</th></tr>
@@ -261,22 +267,44 @@ const views = {
 
   // ------------------------------------------------------- products & services
   async products() {
-    state.items = await api(cap("/items"));
+    const [items, inv] = await Promise.all([api(cap("/items")), api(cap("/inventory"))]);
+    state.items = items;
     return `
       <h1>Products &amp; services</h1>
-      <p class="muted">Save the things you sell so invoices fill in the description and price for you. Each one can post to its own income account.</p>
+      <p class="muted">Save the things you sell so invoices fill in the description and price for you.
+        Tick <em>track inventory</em> for physical products: BookNest then counts stock and records what each sale cost you.</p>
       <div class="two">
         <form class="card" id="itemForm"><h2>New product or service</h2>
-          <div class="row"><input name="name" placeholder="Name" required><input name="price" placeholder="Price" required></div>
+          <div class="row"><input name="name" placeholder="Name" required><input name="price" placeholder="Sale price" required></div>
           <input name="description" placeholder="Description shown on invoices" style="width:100%;margin-bottom:8px">
-          <div class="row"><select name="income_account_id">${accountOptions(["income"])}</select><button>Add</button></div>
+          <div class="row"><select name="income_account_id">${accountOptions(["income"])}</select></div>
+          <div class="row">
+            <label class="small" style="flex:0 0 auto"><input type="checkbox" name="track_inventory" id="trackInv"> Track inventory</label>
+            <label class="small">Reorder when at or below <input name="reorder_point" value="0" style="max-width:70px"></label>
+            <button style="flex:0 0 auto">Add</button></div>
         </form>
-        <div class="card"><table>
-          <tr><th>Name</th><th>Income account</th><th class="num">Price</th></tr>
-          ${state.items.map((it) => `<tr><td>${esc(it.name)}<div class="small muted">${esc(it.description)}</div></td>
-            <td>${esc(it.account_name)}</td><td class="num">${money(it.price)}</td></tr>`).join("") || `<tr><td class="muted">Nothing yet.</td></tr>`}
-        </table></div>
-      </div>`;
+        <div class="card"><h2>Inventory value</h2>
+          <div class="stat"><div class="value">${money(inv.total_value)}</div></div>
+          <p class="small muted">${inv.rows.length} tracked product(s) at average cost.
+            ${inv.rows.length ? (inv.ties ? `<span class="pill">matches the Inventory account ✓</span>`
+              : `<span class="pill bad">differs from the Inventory account (${money(inv.book_value)})</span>`) : ""}</p>
+          <p class="small muted">Start by clicking <strong>Receive</strong> on a product to record the stock you have.
+            For stock you already owned, choose <em>Owner's Equity</em> as how you paid.</p>
+        </div>
+      </div>
+      <div class="card"><table>
+        <tr><th>Name</th><th>Income account</th><th class="num">Price</th><th class="num">In stock</th>
+          <th class="num">Avg. cost</th><th class="num">Stock value</th><th></th></tr>
+        ${items.map((it) => `<tr><td>${esc(it.name)}<div class="small muted">${esc(it.description)}</div></td>
+          <td>${esc(it.account_name)}</td><td class="num">${money(it.price)}</td>
+          ${it.track_inventory ? `
+            <td class="num">${it.qty_on_hand} ${it.qty_on_hand <= it.reorder_point ? `<span class="pill bad" title="At or below ${it.reorder_point}">low</span>` : ""}</td>
+            <td class="num">${money(it.avg_cost)}</td><td class="num">${money(it.qty_on_hand * it.avg_cost)}</td>
+            <td style="white-space:nowrap"><button class="small" data-stock="receive" data-id="${it.id}" data-name="${esc(it.name)}" data-cost="${it.avg_cost}">Receive</button>
+              <button class="small ghost" data-stock="count" data-id="${it.id}" data-name="${esc(it.name)}" data-qty="${it.qty_on_hand}">Count</button>
+              <button class="small ghost" data-history="${it.id}" data-name="${esc(it.name)}" title="Stock history">⏱</button></td>`
+          : `<td class="num muted">-</td><td></td><td></td><td></td>`}</tr>`).join("") || `<tr><td class="muted">Nothing yet.</td></tr>`}
+      </table></div>`;
   },
 
   // --------------------------------------------------------------------- bills
@@ -524,6 +552,52 @@ const views = {
       </table></div>`;
   },
 
+  // ------------------------------------------------------------------- mileage
+  async mileage() {
+    const year = state.mileageYear || new Date().getFullYear();
+    const m = await api(cap(`/mileage?year=${year}`));
+    const most = Math.max(1, ...m.months.map(Number));
+    const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    return `
+      <h1>Mileage log</h1>
+      <p class="muted">Log business driving as you go. At tax time the IRS standard mileage rate turns your miles into a deduction.
+        Keep the purpose of every trip: it's what an auditor asks for.</p>
+      <div class="two">
+        <form class="card" id="tripForm"><h2>Add a trip</h2>
+          <div class="row"><input type="date" name="date" value="${today()}" required style="flex:0 0 160px">
+            <input name="purpose" placeholder="Business purpose, e.g. Client meeting" required></div>
+          <div class="row"><input name="start_place" placeholder="From"><input name="end_place" placeholder="To"></div>
+          <div class="row"><input name="miles" placeholder="Miles" required style="flex:0 0 110px">
+            <label class="small" style="flex:0 0 auto"><input type="checkbox" name="round_trip"> Round trip (doubles the miles)</label>
+            <button style="flex:0 0 auto">Add trip</button></div>
+        </form>
+        <div class="card"><h2>${year} deduction</h2>
+          <div class="stat"><div class="value">${money(m.deduction)}</div></div>
+          <p class="small muted">${esc(m.total_miles)} miles × ${money(m.rate)} a mile</p>
+          <form id="rateForm" class="row">
+            <label class="small">Rate per mile <input name="rate" value="${(m.rate / 100).toFixed(2)}" style="max-width:80px"></label>
+            <button class="small ghost" style="flex:0 0 auto">Save rate</button></form>
+          <p class="small muted">The IRS sets a new rate every year. Check the current one at irs.gov before you file.</p>
+          <form id="yearForm" class="row"><label class="small">Year <input name="year" value="${year}" style="max-width:80px"></label>
+            <button class="small ghost" style="flex:0 0 auto">Show</button>
+            <a href="${cap(`/mileage.csv?year=${year}`)}" style="flex:0 0 auto"><button type="button" class="small ghost">⬇ CSV</button></a></form>
+        </div>
+      </div>
+      <div class="card"><h2>Miles per month</h2>
+        <table>${m.months.map((mi, i) => Number(mi) ? `<tr><td style="width:60px">${MONTHS[i]}</td>
+          <td><div class="meter"><div style="width:${(Number(mi) / most) * 100}%"></div></div></td>
+          <td class="num" style="width:90px">${esc(mi)} mi</td></tr>` : "").join("") || `<tr><td class="muted">No trips in ${year} yet.</td></tr>`}</table>
+      </div>
+      <div class="card"><h2>Trips</h2><table>
+        <tr><th>Date</th><th>Purpose</th><th>From → To</th><th class="num">Miles</th><th></th></tr>
+        ${m.trips.map((t) => `<tr><td>${esc(t.date)}</td><td>${esc(t.purpose)}</td>
+          <td class="small">${esc(t.start_place)}${t.end_place ? " → " + esc(t.end_place) : ""}</td>
+          <td class="num">${esc(t.miles)}</td>
+          <td><button class="ghost small" data-del-trip="${t.id}" title="Delete">✕</button></td></tr>`).join("")
+          || `<tr><td colspan="5" class="muted">No trips yet.</td></tr>`}
+      </table></div>`;
+  },
+
   // ------------------------------------------------------------------- reports
   async reports() {
     const start = state.rStart || `${new Date().getFullYear()}-01-01`;
@@ -655,9 +729,27 @@ function agingTable(title, a) {
     <tr class="total"><td>Total</td>${cols.map((c) => `<td class="num">${money(a.totals[c])}</td>`).join("")}<td class="num">${money(a.totals.total)}</td></tr>
   </table></div>`;
 }
+// A mailto: link that opens the user's own mail app with a polite reminder
+// already written. Nothing is sent until they press Send themselves.
+function reminderLink(inv) {
+  const company = $("#company").selectedOptions[0]?.textContent || "us";
+  const days = Math.round((Date.now() - new Date(inv.due_date)) / 864e5);
+  const body = `Hi ${inv.customer_name},
+
+This is a friendly reminder that invoice ${inv.number} for ${money(inv.balance_due)} was due on ${inv.due_date} (${days} day(s) ago).
+
+You can view the invoice here: ${location.origin}/invoice/${state.company}/${inv.id}
+
+If you've already sent payment, thank you, and please ignore this message.
+
+Best regards,
+${company}`;
+  return `mailto:${encodeURIComponent(inv.customer_email)}?subject=${encodeURIComponent(`Reminder: invoice ${inv.number} is overdue`)}&body=${encodeURIComponent(body)}`;
+}
+
 function txnTable(txns, deletable) {
   // Entries created by invoices/bills/credit notes are changed from those pages instead
-  const locked = ["invoice", "payment", "bill", "bill-payment", "credit"];
+  const locked = ["invoice", "payment", "bill", "bill-payment", "credit", "inventory", "void"];
   return `<table><tr><th>Date</th><th>Description</th><th>Accounts</th><th class="num">Debit</th><th class="num">Credit</th><th></th></tr>
     ${txns.map((t) => `<tr>
       <td>${esc(t.date)}</td>
@@ -735,7 +827,18 @@ async function handleSubmit(e) {
     case "quickForm": await post("/transactions", d); toast("Saved"); break;
     case "customerForm": await post("/customers", d); break;
     case "vendorForm": await post("/vendors", { ...d, is_1099: !!d.is_1099 }); break;
-    case "itemForm": await post("/items", d); toast("Saved"); break;
+    case "itemForm": await post("/items", { ...d, track_inventory: !!d.track_inventory }); toast("Saved"); break;
+    case "tripForm": await post("/mileage", { ...d, round_trip: !!d.round_trip }); toast("Trip added"); break;
+    case "rateForm": await post("/mileage/rate", d); toast("Rate saved"); break;
+    case "yearForm": state.mileageYear = Number(d.year) || null; break;
+    case "stockForm": {
+      const dlg = $("#stockDialog");
+      if (dlg.dataset.mode === "receive") await post(`/items/${dlg.dataset.id}/receive`, d);
+      else await post(`/items/${dlg.dataset.id}/adjust`, { counted: d.quantity, date: d.date, note: d.note });
+      dlg.close();
+      toast(dlg.dataset.mode === "receive" ? "Stock added" : "Stock count saved");
+      break;
+    }
     case "billForm": await post("/bills", d); toast("Bill saved"); break;
     case "accountForm": await post("/accounts", d); break;
     case "ruleForm": await post("/rules", d); toast("Rule added"); break;
@@ -839,6 +942,10 @@ async function handleClick(e) {
   if (t.dataset.register) { state.registerAccount = t.dataset.register; return go("register"); }
   if (t.dataset.pay) return openPayDialog(t.dataset);
   if (t.dataset.attach) return openFilesDialog(Number(t.dataset.attach));
+  if (t.dataset.stock) return openStockDialog(t.dataset);
+  if (t.dataset.history) return openHistory(t.dataset.history, t.dataset.name);
+  if (t.closest("#openSearch")) return openSearch();
+  if (t.id === "menuToggle") return document.body.classList.toggle("menu-open");
   if (t.dataset.v1099) {
     await api(cap(`/vendors/${t.dataset.v1099}/1099`), { method: "POST", body: { is_1099: t.checked } });
     return toast(t.checked ? "Marked as 1099 contractor" : "No longer tracked for 1099");
@@ -875,6 +982,11 @@ async function handleClick(e) {
       account_id: r.account_id, date: r.date, statement_balance: r.balance, line_ids: [...r.checked] } });
     state.rec = null;
     toast("Reconciled ✓");
+  } else if (t.dataset.void && confirm(`Void ${t.dataset.label}? This reverses it in your books (the record is kept).`)) {
+    await api(cap(`/invoices/${t.dataset.void}/void`), { method: "POST", body: {} });
+    toast(`${t.dataset.label} voided`);
+  } else if (t.dataset.delTrip && confirm("Delete this trip?")) {
+    await api(cap(`/mileage/${t.dataset.delTrip}`), { method: "DELETE" });
   } else if (t.dataset.del && confirm("Delete this transaction?")) {
     await api(cap(`/transactions/${t.dataset.del}`), { method: "DELETE" });
   } else if (t.dataset.confirm) {
@@ -919,6 +1031,98 @@ async function openFilesDialog(id) {
   if (!dlg.open) dlg.showModal();
 }
 
+// Receive stock (buying) or count stock (fixing the number on hand)
+function openStockDialog({ stock, id, name, cost, qty }) {
+  const dlg = $("#stockDialog");
+  const receiving = stock === "receive";
+  dlg.dataset.mode = stock;
+  dlg.dataset.id = id;
+  $("#stockTitle").textContent = receiving ? `Receive stock · ${name}` : `Count stock · ${name}`;
+  $("#stockQtyLabel").firstChild.textContent = receiving ? "Quantity received " : "Counted on the shelf ";
+  $("#stockQty").value = receiving ? "" : qty;
+  $("#stockCost").value = receiving && Number(cost) ? (cost / 100).toFixed(2) : "";
+  $("#stockCostRow").classList.toggle("hidden", !receiving);
+  $("#stockAccountRow").classList.toggle("hidden", !receiving);
+  $("#stockCost").required = receiving;
+  $("#stockDate").value = today();
+  $("#stockNote").value = "";
+  // How you paid: a bank or card, on account (A/P), or stock you already owned (equity)
+  const choices = [...bankAccounts(), ...state.accounts.filter((a) => a.code === "2100" || a.code === "3000")];
+  $("#stockAccount").innerHTML = choices.map((a) => `<option value="${a.id}">${esc(a.code)} · ${esc(a.name)}</option>`).join("");
+  dlg.showModal();
+}
+
+async function openHistory(id, name) {
+  const moves = await api(cap(`/items/${id}/history`));
+  const KIND = { purchase: "Received", sale: "Sold", adjust: "Count", void: "Returned (void)" };
+  $("#infoTitle").textContent = `Stock history · ${name}`;
+  $("#infoBody").innerHTML = `<table><tr><th>Date</th><th>What</th><th class="num">Qty</th><th class="num">Unit cost</th><th>Note</th></tr>
+    ${moves.map((m) => `<tr><td>${esc(m.date)}</td><td>${KIND[m.kind] || esc(m.kind)}</td>
+      <td class="num ${m.quantity < 0 ? "neg" : "pos"}">${m.quantity > 0 ? "+" : ""}${m.quantity}</td>
+      <td class="num">${money(m.unit_cost)}</td><td class="small">${esc(m.note)}</td></tr>`).join("")
+      || `<tr><td colspan="5" class="muted">No stock movements yet.</td></tr>`}</table>`;
+  $("#infoDialog").showModal();
+}
+
+// ------------------------------------------------------------ Ctrl+K search
+// One box that finds anything: customers, invoices, accounts, transactions...
+// plus "go to" shortcuts for every page. Arrow keys move, Enter opens.
+const PAGES = [...document.querySelectorAll("nav a")].map((a) => ({ kind: "page", view: a.dataset.view, label: a.textContent.trim() }));
+const KIND_ICON = { page: "↪", customer: "👤", vendor: "🏪", invoice: "🧾", bill: "📄", item: "📦", account: "📒", transaction: "💳" };
+let searchResults = [], searchIndex = 0, searchTimer;
+
+function openSearch() {
+  $("#searchInput").value = "";
+  renderSearch(PAGES);
+  $("#searchDialog").showModal();
+  $("#searchInput").focus();
+}
+function renderSearch(list) {
+  searchResults = list.slice(0, 40);
+  searchIndex = 0;
+  $("#searchList").innerHTML = searchResults.map((r, n) => `<li data-n="${n}" class="${n ? "" : "sel"}">
+      <span>${KIND_ICON[r.kind] || ""}</span><span class="grow">${esc(r.label)}</span>
+      <span class="small muted">${esc(r.sub || (r.kind === "page" ? "Go to page" : r.kind))}</span></li>`).join("")
+    || `<li class="muted">Nothing found</li>`;
+}
+async function runSearch() {
+  const q = $("#searchInput").value.trim();
+  const pages = PAGES.filter((p) => p.label.toLowerCase().includes(q.toLowerCase()));
+  if (q.length < 2) return renderSearch(pages);
+  const found = await fetch(cap(`/search?q=${encodeURIComponent(q)}`)).then((r) => r.json());
+  if ($("#searchInput").value.trim() === q) renderSearch([...pages, ...found]);   // ignore stale answers
+}
+function moveSearch(step) {
+  if (!searchResults.length) return;
+  searchIndex = (searchIndex + step + searchResults.length) % searchResults.length;
+  document.querySelectorAll("#searchList li").forEach((li, n) => li.classList.toggle("sel", n === searchIndex));
+  document.querySelector("#searchList li.sel")?.scrollIntoView({ block: "nearest" });
+}
+// Open what was picked: each kind of result lives on a different page
+function pickSearch(r) {
+  if (!r) return;
+  $("#searchDialog").close();
+  if (r.kind === "page") return go(r.view);
+  if (r.kind === "account") { state.registerAccount = String(r.id); return go("register"); }
+  if (r.kind === "transaction") { state.txFilter = { q: r.label }; return go("transactions"); }
+  go({ customer: "invoices", invoice: "invoices", vendor: "bills", bill: "bills", item: "products" }[r.kind]);
+}
+$("#searchInput").addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 150); });
+$("#searchInput").addEventListener("keydown", (e) => {
+  if (e.key === "ArrowDown") { e.preventDefault(); moveSearch(1); }
+  if (e.key === "ArrowUp") { e.preventDefault(); moveSearch(-1); }
+  if (e.key === "Enter") { e.preventDefault(); pickSearch(searchResults[searchIndex]); }
+});
+$("#searchList").addEventListener("click", (e) => pickSearch(searchResults[e.target.closest("li")?.dataset.n]));
+document.addEventListener("keydown", (e) => {
+  // Ctrl+K on Windows/Linux, Cmd+K on Mac, or "/" when not typing in a field
+  const typing = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName);
+  if (((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") || (e.key === "/" && !typing)) {
+    e.preventDefault();
+    if (!$("#searchDialog").open) openSearch();
+  }
+});
+
 // Fill in and open the payment pop-up for an invoice or a bill
 function openPayDialog({ pay, id, due, label }) {
   const dlg = $("#payDialog");
@@ -946,6 +1150,7 @@ async function render() {
 }
 function go(view) {
   state.view = view;
+  document.body.classList.remove("menu-open");   // phones: hide the menu again
   const navView = view === "register" ? "accounts" : view;
   document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === navView));
   render();

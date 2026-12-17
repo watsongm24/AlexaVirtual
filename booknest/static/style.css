@@ -103,3 +103,34 @@ a { color: var(--accent); }
 .meter > div { height: 100%; background: var(--income); }
 .meter.over > div { background: var(--danger); }
 .section-title td { padding-top: 14px; font-weight: 700; }
+
+/* ---- Void invoices ---- */
+.pill.muted-pill { background: var(--bg); color: var(--muted); border: 1px solid var(--border); }
+
+/* ---- Ctrl+K search ---- */
+.search-btn { display: flex; justify-content: space-between; align-items: center; }
+kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; color: var(--muted); }
+dialog.search { width: 560px; max-width: 94vw; padding: 12px; margin-top: 12vh; }
+#searchInput { width: 100%; font-size: 16px; padding: 10px 12px; }
+#searchList { list-style: none; margin: 8px 0; padding: 0; max-height: 50vh; overflow-y: auto; }
+#searchList li { display: flex; gap: 10px; align-items: center; padding: 7px 10px; border-radius: 8px; cursor: pointer; }
+#searchList li.sel, #searchList li:hover { background: var(--accent-soft); }
+#searchList .grow { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- Phones: the sidebar becomes a top bar with a ☰ menu ---- */
+#menuToggle { display: none; }
+@media (max-width: 700px) {
+  body { flex-direction: column; }
+  .sidebar { width: 100%; height: auto; position: sticky; top: 0; z-index: 5; padding: 10px 14px;
+    border-right: 0; border-bottom: 1px solid var(--border); }
+  .brand { display: flex; justify-content: space-between; align-items: center; margin: 0; }
+  #menuToggle { display: inline-block; font-size: 18px; }
+  /* everything below the logo is hidden until the menu is opened */
+  .sidebar > :not(.brand) { display: none; }
+  body.menu-open .sidebar > :not(.brand):not(.hidden) { display: flex; }
+  body.menu-open .sidebar { max-height: 100vh; overflow-y: auto; }
+  main { padding: 16px 12px; }
+  .grid { grid-template-columns: 1fr 1fr; }
+  .card { overflow-x: auto; }                     /* wide tables scroll sideways inside their card */
+  dialog { max-width: 94vw; }
+}

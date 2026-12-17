@@ -9,7 +9,8 @@
 <body>
   <!-- Left sidebar: company picker + navigation -->
   <aside class="sidebar">
-    <div class="brand">🪺 BookNest</div>
+    <div class="brand">🪺 BookNest <button class="ghost small" id="menuToggle" aria-label="Menu">☰</button></div>
+    <button class="ghost small search-btn" id="openSearch">🔍 Search <kbd>Ctrl K</kbd></button>
     <label class="small muted" for="company">Company</label>
     <select id="company"></select>
     <button class="ghost small" id="newCompany">+ New company</button>
@@ -22,6 +23,7 @@
       <a data-view="products">Products &amp; services</a>
       <a data-view="bills">Bills &amp; vendors</a>
       <a data-view="recurring">Recurring</a>
+      <a data-view="mileage">Mileage</a>
       <a data-view="reconcile">Reconcile</a>
       <a data-view="accounts">Chart of accounts</a>
       <a data-view="budgets">Budgets</a>
@@ -72,6 +74,36 @@
         <button>Save changes</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Pop-up to receive stock or record a stock count -->
+  <dialog id="stockDialog">
+    <form id="stockForm">
+      <h2 id="stockTitle">Stock</h2>
+      <label class="small" id="stockQtyLabel">Quantity <input name="quantity" id="stockQty" required inputmode="numeric"></label>
+      <label class="small" id="stockCostRow">Cost per unit <input name="unit_cost" id="stockCost"></label>
+      <label class="small" id="stockAccountRow">Paid from <select name="account_id" id="stockAccount"></select></label>
+      <label class="small">Date <input type="date" name="date" id="stockDate" required></label>
+      <label class="small">Note <input name="note" id="stockNote" placeholder="Optional, e.g. supplier order #"></label>
+      <div class="row" style="margin-top:12px">
+        <button type="button" class="ghost" onclick="this.closest('dialog').close()">Cancel</button>
+        <button>Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Read-only pop-up (stock history) -->
+  <dialog id="infoDialog" style="width:620px">
+    <h2 id="infoTitle"></h2>
+    <div id="infoBody"></div>
+    <div class="row" style="margin-top:12px"><button type="button" class="ghost" onclick="this.closest('dialog').close()">Close</button></div>
+  </dialog>
+
+  <!-- Ctrl+K search -->
+  <dialog id="searchDialog" class="search">
+    <input id="searchInput" placeholder="Search customers, invoices, accounts, transactions… or type a page name" autocomplete="off">
+    <ul id="searchList"></ul>
+    <div class="small muted">↑ ↓ to move · Enter to open · Esc to close</div>
   </dialog>
 
   <!-- Pop-up for receipts & files attached to a transaction -->

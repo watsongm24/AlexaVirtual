@@ -16,10 +16,14 @@ bills). All code here is original.
 - **Journal entries** for transfers and corrections, with a live debits = credits check
 - **Transaction search** by text, date range and account
 - **Invoices & customers**: products & services, **sales tax**, **partial payments**, a **printable invoice / PDF**, and overdue tracking
+- **Void invoices** sent by mistake: the entry is reversed, the history is kept
+- **Overdue reminders**: one click opens a polite, pre-written reminder email in your own mail app
 - **Credit notes** for refunds, discounts and returns, which lower what the customer owes
 - **Customer statements**: a printable statement of account per customer (opening balance, activity, amount due)
 - **Estimates (quotes)** that turn into invoices with one click
 - **Bills & vendors**, with partial payments; flag contractors as **1099** vendors
+- **Inventory tracking** for physical products: receive stock, sell it on invoices (cost of goods sold is posted automatically at moving-average cost), stock counts that write off shrinkage, stock history, low-stock alerts, and an inventory value that ties to the balance sheet
+- **Mileage log**: record business trips and get the standard-mileage deduction per year, with a CSV export
 - **Receipt attachments** 📎: attach photos or PDFs to any transaction (PDF and image files only, up to 10 MB)
 - **Recurring transactions & invoices** (weekly, monthly, quarterly, yearly). Anything that came due while the app was closed is created when you next open it.
 - **Budgets**: a monthly amount per income/expense account, with progress bars
@@ -29,6 +33,8 @@ bills). All code here is original.
 - **Close the books** through a date so past periods can't be changed, plus an **audit log** of every change
 - **One-click backup**: a zip of the database plus all attached receipts
 - **Optional password** so other people on your network can't open your books
+- **Search everything** with Ctrl+K (or `/`): customers, invoices, bills, products, accounts, transactions and pages
+- **Works on phones**: the sidebar folds into a ☰ menu
 - **Dark/light mode**
 - **Optional AI (Claude)**: suggests categories for imported transactions (you still confirm them) and answers questions about your books in plain English
 

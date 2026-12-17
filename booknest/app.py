@@ -104,6 +104,14 @@ def body():
     return request.get_json(force=True) or {}
 
 
+def csv_safe(text):
+    """Spreadsheets run cells starting with = + - @ as formulas. A bank memo
+    like '=HYPERLINK(...)' could then do harm when your accountant opens the
+    file, so such text gets a leading apostrophe, which makes it plain text."""
+    text = str(text or "")
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
 def optional_cents(value):
     """'' or None -> None (meaning "the full amount"), otherwise cents."""
     return None if value in (None, "") else to_cents(value)
@@ -302,7 +310,91 @@ def items(cid):
 def create_item(cid):
     b = body()
     return jsonify({"id": ledger.create_item(cid, b["name"], to_cents(b["price"]),
-                                             int(b["income_account_id"]), b.get("description", ""))})
+                                             int(b["income_account_id"]), b.get("description", ""),
+                                             bool(b.get("track_inventory")), int(b.get("reorder_point") or 0))})
+
+
+# -------------------------------------------------------------------- inventory
+@app.get("/api/<int:cid>/inventory")
+def inventory(cid):
+    return jsonify(ledger.inventory_report(cid))
+
+
+@app.post("/api/<int:cid>/items/<int:item_id>/receive")
+def receive_inventory(cid, item_id):
+    """Add stock: {quantity, unit_cost, date, account_id (how you paid), note}"""
+    b = body()
+    ledger.receive_inventory(cid, item_id, b.get("date") or date.today().isoformat(), int(b["quantity"]),
+                             to_cents(b["unit_cost"]), int(b["account_id"]), b.get("note", ""))
+    return jsonify({"ok": True})
+
+
+@app.post("/api/<int:cid>/items/<int:item_id>/adjust")
+def adjust_inventory(cid, item_id):
+    """Set stock to a physical count: {counted, date, note}"""
+    b = body()
+    ledger.adjust_inventory(cid, item_id, b.get("date") or date.today().isoformat(), int(b["counted"]), b.get("note", ""))
+    return jsonify({"ok": True})
+
+
+@app.post("/api/<int:cid>/items/<int:item_id>/reorder")
+def set_reorder(cid, item_id):
+    ledger.set_reorder_point(cid, item_id, int(body().get("reorder_point") or 0))
+    return jsonify({"ok": True})
+
+
+@app.get("/api/<int:cid>/items/<int:item_id>/history")
+def item_history(cid, item_id):
+    return jsonify(ledger.item_history(cid, item_id))
+
+
+# ---------------------------------------------------------------------- mileage
+@app.get("/api/<int:cid>/mileage")
+def mileage(cid):
+    return jsonify(ledger.mileage_summary(cid, int(request.args.get("year") or date.today().year)))
+
+
+@app.post("/api/<int:cid>/mileage")
+def add_trip(cid):
+    b = body()
+    return jsonify({"id": ledger.add_trip(cid, b.get("date") or date.today().isoformat(), b["miles"],
+                                          b.get("purpose", ""), b.get("start_place", ""), b.get("end_place", ""),
+                                          bool(b.get("round_trip")))})
+
+
+@app.delete("/api/<int:cid>/mileage/<int:trip_id>")
+def delete_trip(cid, trip_id):
+    ledger.delete_trip(cid, trip_id)
+    return jsonify({"ok": True})
+
+
+@app.post("/api/<int:cid>/mileage/rate")
+def mileage_rate(cid):
+    ledger.set_mileage_rate(cid, to_cents(body()["rate"]))
+    return jsonify({"ok": True})
+
+
+@app.get("/api/<int:cid>/mileage.csv")
+def mileage_csv(cid):
+    """The mileage log as a spreadsheet, for your accountant."""
+    s = ledger.mileage_summary(cid, int(request.args.get("year") or date.today().year))
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["Date", "Purpose", "From", "To", "Miles"])
+    for t in reversed(s["trips"]):
+        w.writerow([t["date"], csv_safe(t["purpose"]), csv_safe(t["start_place"]), csv_safe(t["end_place"]), t["miles"]])
+    w.writerow([])
+    w.writerow(["Total miles", s["total_miles"]])
+    w.writerow(["Rate per mile", fmt(s["rate"])])
+    w.writerow(["Deduction", fmt(s["deduction"])])
+    return Response(out.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": f"attachment; filename=mileage-{s['year']}.csv"})
+
+
+# ----------------------------------------------------------------------- search
+@app.get("/api/<int:cid>/search")
+def search(cid):
+    return jsonify(ledger.search(cid, request.args.get("q", "")))
 
 
 # ------------------------------------------------------------------ attachments
@@ -366,6 +458,12 @@ def credit_invoice(cid, iid):
     number = ledger.create_credit_note(cid, iid, b.get("date") or date.today().isoformat(),
                                        to_cents(b["amount"]), b.get("reason", ""))
     return jsonify({"number": number})
+
+
+@app.post("/api/<int:cid>/invoices/<int:iid>/void")
+def void_invoice(cid, iid):
+    ledger.void_invoice(cid, iid, body().get("date") or None)
+    return jsonify({"ok": True})
 
 
 @app.get("/api/<int:cid>/credit-notes")
@@ -562,7 +660,7 @@ def export_csv(cid):
     for t in reversed(ledger.list_transactions(cid, limit=1_000_000)):
         for l in t["lines"]:
             amt = l["amount"]
-            w.writerow([t["date"], t["id"], t["description"], l["code"], l["name"],
+            w.writerow([t["date"], t["id"], csv_safe(t["description"]), l["code"], csv_safe(l["name"]),
                         fmt(amt) if amt > 0 else "", fmt(-amt) if amt < 0 else ""])
     return Response(out.getvalue(), mimetype="text/csv",
                     headers={"Content-Disposition": "attachment; filename=transactions.csv"})

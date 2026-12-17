@@ -282,6 +282,31 @@ CREATE TABLE IF NOT EXISTS credit_notes (
     reason      TEXT NOT NULL DEFAULT ''
 );
 
+-- Every change to a tracked product's stock, newest last. quantity is signed:
+-- + for purchases and returns, - for sales and shrinkage.
+CREATE TABLE IF NOT EXISTS inventory_moves (
+    id             INTEGER PRIMARY KEY,
+    company_id     INTEGER NOT NULL REFERENCES companies(id),
+    item_id        INTEGER NOT NULL REFERENCES items(id),
+    date           TEXT NOT NULL,
+    kind           TEXT NOT NULL,          -- purchase | sale | adjust | void
+    quantity       INTEGER NOT NULL,
+    unit_cost      INTEGER NOT NULL,       -- cents per unit
+    transaction_id INTEGER REFERENCES transactions(id),
+    note           TEXT NOT NULL DEFAULT ''
+);
+
+-- Business driving, for the mileage tax deduction.
+CREATE TABLE IF NOT EXISTS trips (
+    id          INTEGER PRIMARY KEY,
+    company_id  INTEGER NOT NULL REFERENCES companies(id),
+    date        TEXT NOT NULL,
+    purpose     TEXT NOT NULL,
+    start_place TEXT NOT NULL DEFAULT '',
+    end_place   TEXT NOT NULL DEFAULT '',
+    miles       TEXT NOT NULL              -- text Decimal, so 12.4 miles stays exact
+);
+
 -- "If a bank description contains X, file it under account Y."
 CREATE TABLE IF NOT EXISTS rules (
     id          INTEGER PRIMARY KEY,
@@ -308,6 +333,15 @@ MIGRATIONS = [
     ("invoices", "credited", "INTEGER NOT NULL DEFAULT 0", None),
     ("transactions", "bill_id", "INTEGER REFERENCES bills(id)", None),
     ("vendors", "is_1099", "INTEGER NOT NULL DEFAULT 0", None),
+    # Inventory: products can track how many you have and what they cost you.
+    ("items", "track_inventory", "INTEGER NOT NULL DEFAULT 0", None),
+    ("items", "qty_on_hand", "INTEGER NOT NULL DEFAULT 0", None),
+    ("items", "avg_cost", "INTEGER NOT NULL DEFAULT 0", None),        # cents per unit
+    ("items", "reorder_point", "INTEGER NOT NULL DEFAULT 0", None),
+    # What one unit cost us when it was sold (so a void can put it back exactly)
+    ("invoice_items", "unit_cost", "INTEGER NOT NULL DEFAULT 0", None),
+    # Cents per business mile for the mileage deduction
+    ("companies", "mileage_rate", "INTEGER NOT NULL DEFAULT 70", None),
 ]
 
 FREQUENCY_MONTHS = {"monthly": 1, "quarterly": 3, "yearly": 12}
@@ -624,10 +658,10 @@ class Ledger:
         with self.db:
             cur = self.db.execute(
                 """DELETE FROM transactions WHERE id=? AND company_id=? AND invoice_id IS NULL
-                   AND source NOT IN ('bill', 'bill-payment')""",
+                   AND source NOT IN ('bill', 'bill-payment', 'inventory')""",
                 (txn_id, company_id))
         if cur.rowcount == 0:
-            raise LedgerError("Transaction not found (invoice/bill entries can't be deleted directly)")
+            raise LedgerError("Transaction not found (invoice, bill and inventory entries can't be deleted directly)")
         with self.db:
             self._log(company_id, "delete", f"#{txn_id} {txn['date']} {txn['description']}")
         return files   # the caller removes these files from disk
@@ -768,22 +802,29 @@ class Ledger:
         """Customers with how much they currently owe you."""
         return self._rows(
             """SELECT c.*, COALESCE(SUM(i.total - i.paid - i.credited), 0) AS balance
-                 FROM customers c LEFT JOIN invoices i ON i.customer_id=c.id
+                 FROM customers c LEFT JOIN invoices i ON i.customer_id=c.id AND i.status != 'void'
                 WHERE c.company_id=? GROUP BY c.id ORDER BY c.name""", (company_id,))
 
     # ----------------------------------------------------------------- invoices
     # -------------------------------------------------------- products & services
-    def create_item(self, company_id, name, price_cents, income_account_id, description=""):
+    def create_item(self, company_id, name, price_cents, income_account_id, description="",
+                    track_inventory=False, reorder_point=0):
+        """track_inventory=True for physical products you keep in stock.
+        Stock starts at 0: add it with receive_inventory()."""
         if not name.strip():
             raise LedgerError("Item name is required")
         if price_cents < 0:
             raise LedgerError("Price can't be negative")
+        if int(reorder_point) < 0:
+            raise LedgerError("Reorder point can't be negative")
         self._check_account(company_id, income_account_id)
         with self.db:
             return self.db.execute(
-                """INSERT INTO items (company_id, name, description, price, income_account_id)
-                   VALUES (?,?,?,?,?)""",
-                (company_id, name.strip(), description.strip(), price_cents, income_account_id)).lastrowid
+                """INSERT INTO items (company_id, name, description, price, income_account_id,
+                                      track_inventory, reorder_point)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (company_id, name.strip(), description.strip(), price_cents, income_account_id,
+                 int(bool(track_inventory)), int(reorder_point))).lastrowid
 
     def list_items(self, company_id):
         return self._rows(
@@ -811,6 +852,10 @@ class Ledger:
         self._check_open(company_id, issue_date)   # check BEFORE saving anything
         clean, credits, rate, subtotal, tax, total = self._price_items(
             company_id, items, tax_rate, income_account_code)
+        # For products we keep in stock: check there's enough, and work out
+        # what the goods cost us (cost of goods sold, "COGS").
+        unit_costs, stock_out = self._stock_for_sale(company_id, clean)
+        cogs = sum(qty * unit_costs[i] for i, (item_id, qty) in stock_out.items())
 
         count = self._one("SELECT COUNT(*) AS n FROM invoices WHERE company_id=?", (company_id,))["n"]
         number = f"INV-{1001 + count}"
@@ -824,15 +869,80 @@ class Ledger:
                 (company_id, customer_id, number, issue_date, due_date,
                  subtotal, str(rate), tax, total)).lastrowid
             self.db.executemany(
-                """INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, amount, item_id)
-                   VALUES (?,?,?,?,?,?)""", [(inv_id, *c) for c in clean])
+                """INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, amount, item_id, unit_cost)
+                   VALUES (?,?,?,?,?,?,?)""", [(inv_id, *c, unit_costs[n]) for n, c in enumerate(clean)])
 
         lines = [(ar, total)] + [(acct, -amt) for acct, amt in credits.items() if amt]
         if tax:
             lines.append((self.account_by_code(company_id, "2200")["id"], -tax))
-        self.post(company_id, issue_date, f"Invoice {number}", lines,
-                  source="invoice", invoice_id=inv_id)
+        if cogs:
+            # Second half of a product sale: the goods leave your shelf.
+            #   Debit  Cost of Goods Sold  (an expense: what the goods cost you)
+            #   Credit Inventory           (an asset: you have fewer of them)
+            lines += [(self.account_by_code(company_id, "5000")["id"], cogs),
+                      (self._inventory_account(company_id), -cogs)]
+        tid = self.post(company_id, issue_date, f"Invoice {number}", lines,
+                        source="invoice", invoice_id=inv_id)
+        with self.db:
+            for n, (item_id, qty) in stock_out.items():
+                self.db.execute("UPDATE items SET qty_on_hand = qty_on_hand - ? WHERE id=?", (qty, item_id))
+                self.db.execute(
+                    """INSERT INTO inventory_moves (company_id, item_id, date, kind, quantity, unit_cost, transaction_id, note)
+                       VALUES (?,?,?,?,?,?,?,?)""",
+                    (company_id, item_id, issue_date, "sale", -qty, unit_costs[n], tid, number))
         return inv_id
+
+    def _stock_for_sale(self, company_id, clean):
+        """For priced invoice rows, return (unit_costs, stock_out):
+          unit_costs = [cost per unit for each row] (0 for services)
+          stock_out  = {row index: (item_id, whole quantity)} for tracked products
+        Raises if a product doesn't have enough in stock."""
+        unit_costs, stock_out, needed = [], {}, {}
+        for n, (desc, qty, price, amount, item_id) in enumerate(clean):
+            item = item_id and self._one("SELECT * FROM items WHERE id=?", (item_id,))
+            if not item or not item["track_inventory"]:
+                unit_costs.append(0)
+                continue
+            q = Decimal(qty)
+            if q != q.to_integral_value():
+                raise LedgerError(f"{item['name']} is counted in whole units")
+            stock_out[n] = (item_id, int(q))
+            needed[item_id] = needed.get(item_id, 0) + int(q)
+            unit_costs.append(item["avg_cost"])
+            if needed[item_id] > item["qty_on_hand"]:
+                raise LedgerError(f"Only {item['qty_on_hand']} of {item['name']} in stock")
+        return unit_costs, stock_out
+
+    # ----------------------------------------------------------------- void
+    def void_invoice(self, company_id, invoice_id, void_date=None):
+        """Cancel an invoice that was sent by mistake.
+
+        Nothing is deleted (accountants want the history). Instead we post the
+        exact opposite of the original entry, so the two cancel out, mark the
+        invoice 'void', and put any products back on the shelf.
+        Invoices with payments or credit notes must be sorted out first.
+        """
+        inv = self._one("SELECT * FROM invoices WHERE id=? AND company_id=?", (invoice_id, company_id))
+        if not inv:
+            raise LedgerError("Invoice not found")
+        if inv["status"] == "void":
+            raise LedgerError("Invoice is already void")
+        if inv["paid"] or inv["credited"]:
+            raise LedgerError("This invoice has payments or credits. Issue a credit note instead.")
+        void_date = void_date or date.today().isoformat()
+        if void_date < inv["issue_date"]:
+            raise LedgerError("Void date can't be before the invoice date")
+        original = self._one("SELECT id FROM transactions WHERE invoice_id=? AND source='invoice'", (invoice_id,))
+        lines = [(l["account_id"], -l["amount"]) for l in
+                 self._rows("SELECT account_id, amount FROM lines WHERE transaction_id=?", (original["id"],))]
+        tid = self.post(company_id, void_date, f"Void {inv['number']}", lines, source="void", invoice_id=invoice_id)
+        with self.db:
+            self.db.execute("UPDATE invoices SET status='void' WHERE id=?", (invoice_id,))
+            for it in self._rows("""SELECT ii.* FROM invoice_items ii JOIN items i ON i.id=ii.item_id
+                                     WHERE ii.invoice_id=? AND i.track_inventory=1""", (invoice_id,)):
+                self._add_stock(company_id, it["item_id"], int(Decimal(it["quantity"])), it["unit_cost"],
+                                void_date, "void", tid, inv["number"])
+            self._log(company_id, "void", f"{inv['number']} voided on {void_date}")
 
     def _price_items(self, company_id, items, tax_rate="0", income_account_code="4100"):
         """Turn raw line items into priced rows. Shared by invoices and estimates.
@@ -938,6 +1048,8 @@ class Ledger:
         inv = self._one("SELECT * FROM invoices WHERE id=? AND company_id=?", (invoice_id, company_id))
         if not inv:
             raise LedgerError("Invoice not found")
+        if inv["status"] == "void":
+            raise LedgerError("This invoice was voided")
         due = inv["total"] - inv["paid"] - inv["credited"]
         if due <= 0:
             raise LedgerError("Invoice is already paid")
@@ -975,6 +1087,8 @@ class Ledger:
         inv = self._one("SELECT * FROM invoices WHERE id=? AND company_id=?", (invoice_id, company_id))
         if not inv:
             raise LedgerError("Invoice not found")
+        if inv["status"] == "void":
+            raise LedgerError("This invoice was voided")
         due = inv["total"] - inv["paid"] - inv["credited"]
         if amount <= 0 or amount > due:
             raise LedgerError(f"Credit must be between 0.01 and {fmt(due)} (the balance due)")
@@ -1030,12 +1144,13 @@ class Ledger:
 
     def list_invoices(self, company_id):
         invs = self._rows(
-            """SELECT i.*, c.name AS customer_name FROM invoices i
+            """SELECT i.*, c.name AS customer_name, c.email AS customer_email FROM invoices i
                  JOIN customers c ON c.id=i.customer_id
                 WHERE i.company_id=? ORDER BY i.issue_date DESC, i.id DESC""", (company_id,))
         today = date.today().isoformat()
         for inv in invs:
-            inv["balance_due"] = inv["total"] - inv["paid"] - inv["credited"]
+            # A voided invoice is owed by nobody
+            inv["balance_due"] = 0 if inv["status"] == "void" else inv["total"] - inv["paid"] - inv["credited"]
             inv["overdue"] = inv["balance_due"] > 0 and inv["due_date"] < today
             inv["items"] = self._rows("SELECT * FROM invoice_items WHERE invoice_id=?", (inv["id"],))
         return invs
@@ -1330,8 +1445,10 @@ class Ledger:
             return self._one(
                 f"""SELECT COALESCE(SUM(l.amount),0) AS s FROM lines l JOIN transactions t ON t.id=l.transaction_id
                      WHERE l.account_id=? AND {where}""", (tax_acct, start, end))["s"]
-        collected = -total("l.amount < 0 AND t.date BETWEEN ? AND ?")
-        paid = total("l.amount > 0 AND t.date BETWEEN ? AND ?")
+        # Invoices add tax and voids take it back: both count as "collected".
+        # Anything else that touches the account is a payment to the government.
+        collected = -total("t.source IN ('invoice','void') AND t.date BETWEEN ? AND ?")
+        paid = total("t.source NOT IN ('invoice','void') AND t.date BETWEEN ? AND ?")
         owed_now = -self._one("SELECT COALESCE(SUM(amount),0) AS s FROM lines WHERE account_id=?", (tax_acct,))["s"]
         return {"start": start, "end": end, "collected": collected, "paid": paid,
                 "net_for_period": collected - paid, "balance_owed": owed_now}
@@ -1372,7 +1489,9 @@ class Ledger:
             [company_id, start, end, *cash_ids, *cash_ids])
 
         def section(r):
-            if r["type"] in ("income", "expense") or r["code"] in ("1200", "2000", "2100", "2200"):
+            # Receivables, inventory, card, payables and sales tax are part of
+            # running the business day to day, so they count as operating too.
+            if r["type"] in ("income", "expense") or r["code"] in ("1200", "1300", "2000", "2100", "2200"):
                 return "operating"      # day-to-day business
             if r["type"] == "asset":
                 return "investing"      # equipment and other long-term things
@@ -1496,6 +1615,185 @@ class Ledger:
         return {"account": acct, "opening_balance": self._natural(acct["type"], opening),
                 "rows": rows, "closing_balance": running}
 
+    # ---------------------------------------------------------------- inventory
+    def _inventory_account(self, company_id):
+        return self._ensure_account(company_id, "1300", "Inventory", "asset")
+
+    def _tracked_item(self, company_id, item_id):
+        item = self._one("SELECT * FROM items WHERE id=? AND company_id=?", (item_id, company_id))
+        if not item:
+            raise LedgerError("Product not found")
+        if not item["track_inventory"]:
+            raise LedgerError(f"{item['name']} doesn't track inventory")
+        return item
+
+    def _add_stock(self, company_id, item_id, qty, unit_cost, when, kind, tid, note):
+        """Put units on the shelf and update the average cost.
+        Call inside `with self.db:`.
+
+        Moving average: if you have 10 mugs at $4 and buy 10 more at $6, each
+        mug now costs (10*4 + 10*6) / 20 = $5. Sales then use $5 per mug."""
+        item = self._one("SELECT qty_on_hand, avg_cost FROM items WHERE id=?", (item_id,))
+        old_qty = max(item["qty_on_hand"], 0)
+        new_qty = old_qty + qty
+        avg = round((old_qty * item["avg_cost"] + qty * unit_cost) / new_qty) if new_qty else unit_cost
+        self.db.execute("UPDATE items SET qty_on_hand = qty_on_hand + ?, avg_cost=? WHERE id=?", (qty, avg, item_id))
+        self.db.execute(
+            """INSERT INTO inventory_moves (company_id, item_id, date, kind, quantity, unit_cost, transaction_id, note)
+               VALUES (?,?,?,?,?,?,?,?)""", (company_id, item_id, when, kind, qty, unit_cost, tid, note))
+
+    def receive_inventory(self, company_id, item_id, recv_date, quantity, unit_cost, pay_account_id, note=""):
+        """Buy stock (or record what you already have when you start).
+
+            Debit  Inventory                 (an asset: goods on your shelf)
+            Credit Checking / Credit Card /  (how you paid; use Owner's Equity
+                   Accounts Payable           for stock you already owned)
+        The goods only become an expense (COGS) when you sell them.
+        """
+        item = self._tracked_item(company_id, item_id)
+        quantity = int(quantity)
+        if quantity <= 0:
+            raise LedgerError("Quantity must be a positive whole number")
+        if unit_cost <= 0:
+            raise LedgerError("Cost per unit must be positive")
+        tid = self.post(company_id, recv_date, f"Stock received: {quantity} x {item['name']}",
+                        [(self._inventory_account(company_id), quantity * unit_cost),
+                         (pay_account_id, -quantity * unit_cost)], source="inventory")
+        with self.db:
+            self._add_stock(company_id, item_id, quantity, unit_cost, recv_date, "purchase", tid, note.strip())
+        return tid
+
+    def adjust_inventory(self, company_id, item_id, adj_date, counted, note=""):
+        """After counting the shelf: set stock to what's really there.
+        Missing units (breakage, theft) are written off at average cost:
+            Debit Inventory Shrinkage (expense), Credit Inventory."""
+        item = self._tracked_item(company_id, item_id)
+        counted = int(counted)
+        if counted < 0:
+            raise LedgerError("Count can't be negative")
+        diff = counted - item["qty_on_hand"]
+        if diff == 0:
+            raise LedgerError(f"Stock is already {counted}")
+        value = diff * item["avg_cost"]
+        tid = None
+        if value:
+            shrink = self._ensure_account(company_id, "5010", "Inventory Shrinkage", "expense")
+            tid = self.post(company_id, adj_date, f"Stock count: {item['name']} {diff:+d}",
+                            [(self._inventory_account(company_id), value), (shrink, -value)], source="inventory")
+        else:
+            date.fromisoformat(adj_date)
+            self._check_open(company_id, adj_date)
+        with self.db:
+            self.db.execute("UPDATE items SET qty_on_hand=? WHERE id=?", (counted, item_id))
+            self.db.execute(
+                """INSERT INTO inventory_moves (company_id, item_id, date, kind, quantity, unit_cost, transaction_id, note)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (company_id, item_id, adj_date, "adjust", diff, item["avg_cost"], tid, note.strip()))
+        return tid
+
+    def set_reorder_point(self, company_id, item_id, reorder_point):
+        self._tracked_item(company_id, item_id)
+        if int(reorder_point) < 0:
+            raise LedgerError("Reorder point can't be negative")
+        with self.db:
+            self.db.execute("UPDATE items SET reorder_point=? WHERE id=?", (int(reorder_point), item_id))
+
+    def inventory_report(self, company_id):
+        """Stock on hand and what it's worth. The total should equal the
+        Inventory account on the balance sheet (`ties` checks that)."""
+        rows = self._rows("SELECT * FROM items WHERE company_id=? AND track_inventory=1 ORDER BY name", (company_id,))
+        for r in rows:
+            r["value"] = r["qty_on_hand"] * r["avg_cost"]
+            r["low"] = r["qty_on_hand"] <= r["reorder_point"]
+        acct = self._one("SELECT id FROM accounts WHERE company_id=? AND code='1300'", (company_id,))
+        book = self._one("SELECT COALESCE(SUM(amount),0) AS s FROM lines WHERE account_id=?",
+                         (acct["id"],))["s"] if acct else 0
+        total = sum(r["value"] for r in rows)
+        # Average costs are rounded to the cent, so allow a few cents of drift
+        return {"rows": rows, "total_value": total, "book_value": book, "ties": abs(total - book) <= len(rows) * 50}
+
+    def item_history(self, company_id, item_id):
+        self._tracked_item(company_id, item_id)
+        return self._rows("SELECT * FROM inventory_moves WHERE company_id=? AND item_id=? ORDER BY date DESC, id DESC",
+                          (company_id, item_id))
+
+    # ------------------------------------------------------------------ mileage
+    def add_trip(self, company_id, trip_date, miles, purpose, start_place="", end_place="", round_trip=False):
+        date.fromisoformat(trip_date)
+        try:
+            m = Decimal(str(miles))
+        except InvalidOperation:
+            raise LedgerError("Miles must be a number")
+        if m <= 0 or m > 5000:
+            raise LedgerError("Miles must be between 0 and 5,000")
+        if round_trip:
+            m *= 2
+        if not purpose.strip():
+            raise LedgerError("Write the business purpose (the IRS asks for it)")
+        with self.db:
+            return self.db.execute(
+                "INSERT INTO trips (company_id, date, purpose, start_place, end_place, miles) VALUES (?,?,?,?,?,?)",
+                (company_id, trip_date, purpose.strip(), start_place.strip(), end_place.strip(), str(m))).lastrowid
+
+    def delete_trip(self, company_id, trip_id):
+        with self.db:
+            if not self.db.execute("DELETE FROM trips WHERE id=? AND company_id=?", (trip_id, company_id)).rowcount:
+                raise LedgerError("Trip not found")
+
+    def set_mileage_rate(self, company_id, cents):
+        if not 0 < cents <= 500:
+            raise LedgerError("Rate must be between $0.01 and $5.00 a mile")
+        with self.db:
+            self.db.execute("UPDATE companies SET mileage_rate=? WHERE id=?", (cents, company_id))
+
+    def mileage_summary(self, company_id, year):
+        """Trips for one year, miles per month, and the standard-mileage deduction."""
+        rate = self._one("SELECT mileage_rate FROM companies WHERE id=?", (company_id,))["mileage_rate"]
+        trips = self._rows("SELECT * FROM trips WHERE company_id=? AND date BETWEEN ? AND ? ORDER BY date DESC, id DESC",
+                           (company_id, f"{year}-01-01", f"{year}-12-31"))
+        months = [Decimal(0)] * 12
+        for t in trips:
+            months[int(t["date"][5:7]) - 1] += Decimal(t["miles"])
+        total = sum(months)
+        deduction = int((total * rate).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        return {"year": year, "rate": rate, "trips": trips, "months": [str(m) for m in months],
+                "total_miles": str(total), "deduction": deduction}
+
+    # ------------------------------------------------------------------- search
+    def search(self, company_id, q, limit=8):
+        """Find customers, vendors, invoices, bills, products, accounts and
+        transactions whose text contains q (for the Ctrl+K search box)."""
+        q = (q or "").strip()
+        if len(q) < 2:
+            return []
+        # % and _ are wildcards in LIKE; escape them so they match literally
+        like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        esc = "ESCAPE '\\'"
+        out = []
+        def add(kind, sql, label, sub):
+            for r in self._rows(sql + f" LIMIT {limit}", (company_id, like, like)):
+                out.append({"kind": kind, "id": r["id"], "label": label(r), "sub": sub(r)})
+        add("customer", f"SELECT * FROM customers WHERE company_id=? AND (name LIKE ? {esc} OR email LIKE ? {esc})",
+            lambda r: r["name"], lambda r: r["email"] or "Customer")
+        add("vendor", f"SELECT * FROM vendors WHERE company_id=? AND (name LIKE ? {esc} OR email LIKE ? {esc})",
+            lambda r: r["name"], lambda r: r["email"] or "Vendor")
+        add("invoice", f"""SELECT i.*, c.name AS cname FROM invoices i JOIN customers c ON c.id=i.customer_id
+                           WHERE i.company_id=? AND (i.number LIKE ? {esc} OR c.name LIKE ? {esc})
+                           ORDER BY i.issue_date DESC""",
+            lambda r: f"{r['number']} · {r['cname']}", lambda r: f"${fmt(r['total'])} · {r['status']}")
+        add("bill", f"""SELECT b.*, v.name AS vname FROM bills b JOIN vendors v ON v.id=b.vendor_id
+                        WHERE b.company_id=? AND (b.reference LIKE ? {esc} OR v.name LIKE ? {esc})
+                        ORDER BY b.bill_date DESC""",
+            lambda r: f"Bill {r['reference'] or ''} · {r['vname']}", lambda r: f"${fmt(r['total'])} · {r['status']}")
+        add("item", f"SELECT * FROM items WHERE company_id=? AND (name LIKE ? {esc} OR description LIKE ? {esc})",
+            lambda r: r["name"], lambda r: f"${fmt(r['price'])}" + (f" · {r['qty_on_hand']} in stock" if r["track_inventory"] else ""))
+        add("account", f"SELECT * FROM accounts WHERE company_id=? AND (name LIKE ? {esc} OR code LIKE ? {esc}) ORDER BY code",
+            lambda r: f"{r['code']} · {r['name']}", lambda r: r["type"].title() + " account")
+        add("transaction", f"""SELECT * FROM transactions WHERE company_id=? AND (description LIKE ? {esc} OR date LIKE ? {esc})
+                               ORDER BY date DESC, id DESC""",
+            lambda r: r["description"], lambda r: r["date"])
+        return out
+
     def dashboard(self, company_id):
         """Numbers for the home screen."""
         today = date.today()
@@ -1526,6 +1824,7 @@ class Ledger:
             "ytd_expenses": pnl["total_expenses"],
             "ytd_net": pnl["net_income"],
             "to_review": len(self.list_transactions(company_id, unreviewed_only=True)),
+            "low_stock": [i for i in self.inventory_report(company_id)["rows"] if i["low"]],
             "months": months,
         }
 
