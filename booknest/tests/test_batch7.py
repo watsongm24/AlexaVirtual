@@ -1,3 +1,4 @@
+import json
 """Tests for batch 7: time tracking, split transactions, "why did profit
 change?", the multi-turn chat and the accountant packet.
 
@@ -174,7 +175,9 @@ def test_chat_sends_history_and_books(web, monkeypatch):
     app_module, client, cid, acc = web
     sent = {}
     monkeypatch.setattr(app_module.ai, "available", lambda: True)
-    monkeypatch.setattr(app_module.ai, "_create", lambda **k: (sent.update(k), "## Answer\nYou have **$0.00**.")[1])
+    monkeypatch.setattr(app_module.ai, "_create", lambda **k: (sent.update(k), json.dumps(
+        {"answer": "## Answer\nYou have **$0.00**.", "action": {"type": "none", "customer_id": 0, "account_id": 0,
+         "bank_account_id": 0, "amount": "", "hours": "", "date": "", "description": ""}}))[1])
     r = client.post(f"/api/{cid}/ask", json={"question": "And last year?", "history": [
         {"role": "user", "text": "How much cash?"}, {"role": "assistant", "text": "$0.00"}]})
     assert r.get_json()["answer"].startswith("## Answer")

@@ -374,6 +374,11 @@ MIGRATIONS = [
     ("invoices", "late_fee_for", "INTEGER REFERENCES invoices(id)", None),
     # Share of profit to put aside for income tax (a percent, as text)
     ("companies", "tax_set_aside_percent", "TEXT NOT NULL DEFAULT '25'", None),
+    # Progress billing: which estimate (and which of its lines) an invoice bills
+    ("invoices", "estimate_id", "INTEGER REFERENCES estimates(id)", None),
+    ("invoice_items", "estimate_line", "INTEGER", None),
+    # Bill-pay planner: cash to always keep in the bank (cents)
+    ("companies", "cash_cushion", "INTEGER NOT NULL DEFAULT 100000", None),
 ]
 
 FREQUENCY_MONTHS = {"monthly": 1, "quarterly": 3, "yearly": 12}
@@ -1043,6 +1048,9 @@ class Ledger:
             self.db.execute("UPDATE invoices SET status='void' WHERE id=?", (invoice_id,))
             # Hours that were billed on this invoice become unbilled again
             self.db.execute("UPDATE time_entries SET invoice_id=NULL WHERE invoice_id=?", (invoice_id,))
+        if inv["estimate_id"]:
+            self._refresh_estimate(inv["estimate_id"])   # that part of the estimate can be billed again
+        with self.db:
             for it in self._rows("""SELECT ii.* FROM invoice_items ii JOIN items i ON i.id=ii.item_id
                                      WHERE ii.invoice_id=? AND i.track_inventory=1""", (invoice_id,)):
                 self._add_stock(company_id, it["item_id"], int(Decimal(it["quantity"])), it["unit_cost"],
@@ -1084,7 +1092,15 @@ class Ledger:
             amount = int((qty * price).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
             desc = (it.get("description") or "").strip() or (item and (item["description"] or item["name"])) or "Item"
             clean.append((desc, str(qty), price, amount, item and item["id"]))
-            account = item["income_account_id"] if item else default_income
+            if item:
+                account = item["income_account_id"]
+            elif it.get("income_account_id"):        # a custom line can name its income account
+                account = int(it["income_account_id"])
+                if not self._one("SELECT id FROM accounts WHERE id=? AND company_id=? AND type='income'",
+                                 (account, company_id)):
+                    raise LedgerError("Income account not found")
+            else:
+                account = default_income
             credits[account] = credits.get(account, 0) + amount
 
         subtotal = sum(c[3] for c in clean)
@@ -1120,6 +1136,12 @@ class Ledger:
         for r in rows:
             r["items"] = json.loads(r.pop("items_json"))
             r["expired"] = r["status"] == "open" and r["expiry_date"] < today
+            # Progress billing: how much of the estimate (before tax) is invoiced
+            r["billed"] = self._one(
+                """SELECT COALESCE(SUM(subtotal),0) AS s FROM invoices WHERE estimate_id=? AND status!='void'""",
+                (r["id"],))["s"]
+            r["invoices"] = [x["number"] for x in self._rows(
+                "SELECT number FROM invoices WHERE estimate_id=? AND status!='void' ORDER BY id", (r["id"],))]
         return rows
 
     def set_estimate_status(self, company_id, estimate_id, status):
@@ -1127,7 +1149,7 @@ class Ledger:
             raise LedgerError("Status must be open or declined")
         with self.db:
             cur = self.db.execute(
-                "UPDATE estimates SET status=? WHERE id=? AND company_id=? AND status != 'invoiced'",
+                "UPDATE estimates SET status=? WHERE id=? AND company_id=? AND status NOT IN ('invoiced','partial')",
                 (status, estimate_id, company_id))
         if cur.rowcount == 0:
             raise LedgerError("Estimate not found or already invoiced")
@@ -1139,10 +1161,87 @@ class Ledger:
             raise LedgerError("Estimate not found")
         if est["status"] == "invoiced":
             raise LedgerError("This estimate was already turned into an invoice")
-        inv = self.create_invoice(company_id, est["customer_id"], issue_date, due_date,
-                                  json.loads(est["items_json"]), tax_rate=est["tax_rate"])
+        if est["status"] == "partial":
+            raise LedgerError("Part of this estimate is already invoiced. Use \"Invoice the rest\" instead.")
+        items = json.loads(est["items_json"])
+        inv = self.create_invoice(company_id, est["customer_id"], issue_date, due_date, items, tax_rate=est["tax_rate"])
+        self._link_estimate(estimate_id, inv, list(range(len(items))))
+        return inv
+
+    # ---------------------------------------------------------- progress billing
+    def _estimate_lines(self, company_id, estimate_id):
+        """Each estimate line priced, with how much of it is billed so far.
+        Returns (estimate_row, [{description, amount, billed, item_id, income_account_id}])."""
+        est = self._one("SELECT * FROM estimates WHERE id=? AND company_id=?", (estimate_id, company_id))
+        if not est:
+            raise LedgerError("Estimate not found")
+        items = json.loads(est["items_json"])
+        priced, credits, *_ = self._price_items(company_id, items, est["tax_rate"])
+        billed = {r["estimate_line"]: r["s"] for r in self._rows(
+            """SELECT ii.estimate_line, SUM(ii.amount) AS s FROM invoice_items ii JOIN invoices i ON i.id=ii.invoice_id
+                WHERE i.estimate_id=? AND i.status != 'void' GROUP BY ii.estimate_line""", (estimate_id,))}
+        lines = []
+        for n, (desc, qty, price, amount, item_id) in enumerate(priced):
+            item = self._one("SELECT income_account_id, track_inventory FROM items WHERE id=?", (item_id,)) if item_id else None
+            lines.append({"description": desc, "amount": amount, "billed": billed.get(n, 0), "item_id": item_id,
+                          "stocked": bool(item and item["track_inventory"]),
+                          "income_account_id": item["income_account_id"] if item else None})
+        return est, lines
+
+    def _link_estimate(self, estimate_id, invoice_id, line_numbers):
+        """Remember which estimate line each new invoice line bills, then
+        recompute the estimate's status from what's billed."""
+        ids = [r["id"] for r in self._rows("SELECT id FROM invoice_items WHERE invoice_id=? ORDER BY id", (invoice_id,))]
         with self.db:
-            self.db.execute("UPDATE estimates SET status='invoiced', invoice_id=? WHERE id=?", (inv, estimate_id))
+            self.db.execute("UPDATE invoices SET estimate_id=? WHERE id=?", (estimate_id, invoice_id))
+            self.db.executemany("UPDATE invoice_items SET estimate_line=? WHERE id=?", list(zip(line_numbers, ids)))
+        self._refresh_estimate(estimate_id)
+
+    def _refresh_estimate(self, estimate_id):
+        est = self._one("SELECT * FROM estimates WHERE id=?", (estimate_id,))
+        _, lines = self._estimate_lines(est["company_id"], estimate_id)
+        billed, total = sum(l["billed"] for l in lines), sum(l["amount"] for l in lines)
+        last = self._one("SELECT id FROM invoices WHERE estimate_id=? AND status!='void' ORDER BY id DESC LIMIT 1",
+                         (estimate_id,))
+        status = "invoiced" if billed >= total else "partial" if billed else (
+            "open" if est["status"] in ("invoiced", "partial") else est["status"])
+        with self.db:
+            self.db.execute("UPDATE estimates SET status=?, invoice_id=? WHERE id=?",
+                            (status, last["id"] if last else None, estimate_id))
+
+    def invoice_estimate_part(self, company_id, estimate_id, issue_date, due_date, percent=None):
+        """Progress billing: invoice PART of an estimate now (a deposit, or a
+        milestone), the rest later.
+
+        percent=50  -> bill 50% of every line (of the full estimate amount)
+        percent=None -> bill whatever is left, to the cent, so the invoices
+                        always add up to exactly the estimate.
+        Each invoice is normal income when it's sent (the work for that stage
+        is done), so nothing special happens in the books.
+        """
+        est, lines = self._estimate_lines(company_id, estimate_id)
+        if est["status"] in ("invoiced", "declined"):
+            raise LedgerError(f"This estimate is {est['status']}")
+        if any(l["stocked"] for l in lines):
+            raise LedgerError("Estimates with stocked products can only be invoiced in full")
+        if percent is not None:
+            pct = Decimal(str(percent))
+            if not 0 < pct < 100:
+                raise LedgerError("Percent must be between 0 and 100 (use \"Invoice the rest\" for the remainder)")
+        items, numbers = [], []
+        for n, l in enumerate(lines):
+            left = l["amount"] - l["billed"]
+            part = left if percent is None else min(left, int((l["amount"] * pct / 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
+            if part <= 0:
+                continue
+            label = "remaining balance" if percent is None else f"{pct.normalize()}%"
+            items.append({"description": f"{l['description']} ({label} of {est['number']})", "quantity": "1",
+                          "unit_price": str(Decimal(part) / 100), "income_account_id": l["income_account_id"]})
+            numbers.append(n)
+        if not items:
+            raise LedgerError("Nothing left to invoice on this estimate")
+        inv = self.create_invoice(company_id, est["customer_id"], issue_date, due_date, items, tax_rate=est["tax_rate"])
+        self._link_estimate(estimate_id, inv, numbers)
         return inv
 
     def pay_invoice(self, company_id, invoice_id, pay_date, deposit_account_id, amount=None):
@@ -2117,6 +2216,110 @@ class Ledger:
                         "detail": "Based on unpaid bills and expected payments. See the cash forecast."})
         order = {"warn": 0, "info": 1, "good": 2}
         return sorted(out, key=lambda i: order[i["level"]])
+
+    # ---------------------------------------------------------- transfer matching
+    def _bank_side(self, txn_id):
+        """For a 2-line imported transaction: (bank line, other line), else None."""
+        lines = self._rows("""SELECT l.*, a.type, a.name FROM lines l JOIN accounts a ON a.id=l.account_id
+                               WHERE l.transaction_id=?""", (txn_id,))
+        if len(lines) != 2 or any(l["reconciliation_id"] for l in lines):
+            return None
+        banks = [l for l in lines if l["type"] in ("asset", "liability")]
+        others = [l for l in lines if l["type"] not in ("asset", "liability")]
+        return (banks[0], others[0]) if len(banks) == 1 and len(others) == 1 else None
+
+    def find_transfers(self, company_id, max_days=4):
+        """Money moving between your OWN accounts often arrives twice: once in
+        checking's file (money out) and once in savings' or the card's file
+        (money in). Both land in the review queue as income/expense, which is
+        wrong: a transfer is neither. This finds such pairs:
+        same amount, opposite directions, different accounts, within max_days."""
+        txns = self._rows("""SELECT * FROM transactions WHERE company_id=? AND reviewed=0 AND source='import'
+                              ORDER BY date, id""", (company_id,))
+        sides = {}
+        for t in txns:
+            side = self._bank_side(t["id"])
+            if side:
+                sides[t["id"]] = (t, side[0])
+        pairs, used = [], set()
+        for a_id, (a, abank) in sides.items():
+            if a_id in used or abank["amount"] >= 0:          # start from the money-OUT side
+                continue
+            for b_id, (b, bbank) in sides.items():
+                if (b_id in used or b_id == a_id or bbank["amount"] != -abank["amount"]
+                        or bbank["account_id"] == abank["account_id"]
+                        or abs((date.fromisoformat(a["date"]) - date.fromisoformat(b["date"])).days) > max_days):
+                    continue
+                pairs.append({"out_id": a_id, "in_id": b_id, "amount": -abank["amount"],
+                              "from": abank["name"], "to": bbank["name"], "out_date": a["date"], "in_date": b["date"],
+                              "out_desc": a["description"], "in_desc": b["description"]})
+                used.update((a_id, b_id))
+                break
+        return pairs
+
+    def match_transfer(self, company_id, out_id, in_id):
+        """Replace the two half-entries with ONE transfer between the accounts:
+            Debit  the account the money went INTO
+            Credit the account the money came OUT of
+        Receipts attached to either are moved onto the new entry."""
+        pair = next((p for p in self.find_transfers(company_id) if p["out_id"] == out_id and p["in_id"] == in_id), None)
+        if not pair:
+            raise LedgerError("Those two transactions don't look like a transfer any more")
+        a, b = self._bank_side(out_id)[0], self._bank_side(in_id)[0]
+        t_out = self._one("SELECT * FROM transactions WHERE id=?", (out_id,))
+        self._check_open(company_id, t_out["date"])
+        self._check_open(company_id, self._one("SELECT date FROM transactions WHERE id=?", (in_id,))["date"])
+        new_id = self.post(company_id, t_out["date"], f"Transfer: {pair['from']} → {pair['to']}",
+                           [(b["account_id"], pair["amount"]), (a["account_id"], -pair["amount"])], source="transfer")
+        with self.db:
+            self.db.execute("UPDATE attachments SET transaction_id=? WHERE transaction_id IN (?,?)", (new_id, out_id, in_id))
+            self.db.execute("DELETE FROM transactions WHERE id IN (?,?)", (out_id, in_id))
+            self._log(company_id, "transfer", f"Matched #{out_id} and #{in_id} as one transfer of {fmt(pair['amount'])}")
+        return new_id
+
+    # --------------------------------------------------------- bill-pay planner
+    def set_cash_cushion(self, company_id, cents):
+        if cents < 0:
+            raise LedgerError("The cushion can't be negative")
+        with self.db:
+            self.db.execute("UPDATE companies SET cash_cushion=? WHERE id=?", (cents, company_id))
+
+    def bill_plan(self, company_id, today=None, horizon_days=14):
+        """Which open bills to pay now, keeping a cash cushion in the bank.
+
+        Bills are taken in due-date order (overdue first). Each one that's due
+        within the horizon is marked "pay" if paying it still leaves at least
+        the cushion; otherwise "wait". Bills due later are "later".
+        Money you expect to come in isn't counted: the plan only spends cash
+        you actually have."""
+        today = today or date.today()
+        cushion = self._one("SELECT cash_cushion FROM companies WHERE id=?", (company_id,))["cash_cushion"]
+        ids = self._cash_ids(company_id)
+        cash = sum(a["balance"] for a in self.list_accounts(company_id) if a["id"] in ids)
+        horizon = (today + timedelta(days=horizon_days)).isoformat()
+        left, rows = cash, []
+        for b in sorted((b for b in self.list_bills(company_id) if b["balance_due"] > 0), key=lambda b: (b["due_date"], b["id"])):
+            due = b["balance_due"]
+            row = {"bill_id": b["id"], "vendor": b["vendor_name"], "reference": b["reference"],
+                   "due_date": b["due_date"], "amount": due, "overdue": b["due_date"] < today.isoformat()}
+            if b["due_date"] > horizon:
+                row.update(advice="later", reason=f"Due after {horizon}")
+            elif left - due >= cushion:
+                left -= due
+                row.update(advice="pay", reason="Leaves your cushion untouched")
+            else:
+                row.update(advice="wait", reason=f"Would take cash below your {usd(cushion)} cushion")
+            rows.append(row)
+        return {"cash": cash, "cushion": cushion, "after_paying": left, "horizon": horizon, "rows": rows,
+                "to_pay": sum(r["amount"] for r in rows if r["advice"] == "pay")}
+
+    def pay_bills(self, company_id, bill_ids, pay_date, from_account_id):
+        """Pay several bills in full at once (the planner's "Pay these")."""
+        if not bill_ids:
+            raise LedgerError("Pick at least one bill")
+        for bid in bill_ids:
+            self.pay_bill(company_id, int(bid), pay_date, from_account_id)
+        return len(bill_ids)
 
     # ---------------------------------------------------------- customer portal
     def share_customer(self, company_id, customer_id):

@@ -250,3 +250,24 @@ details summary { cursor: pointer; color: var(--muted); margin-top: 8px; }
 .receipt-preview { min-height: 60px; border: 1px dashed var(--border); border-radius: 8px; padding: 8px; }
 .receipt-preview img { max-width: 100%; max-height: 220px; display: block; margin: 0 auto 6px; border-radius: 6px; }
 .scanning { margin-top: 4px; }
+
+/* ---------------------------------------------------------------- batch 9 */
+/* A link that looks like a button (e.g. "Download a fresh copy") */
+a.button { display: inline-block; text-decoration: none; border-radius: 8px; padding: 8px 14px; font-weight: 600; }
+a.button.ghost { color: var(--text); border: 1px solid var(--border); }
+
+/* Progress billing: a thin bar showing how much of an estimate is invoiced */
+.progress { height: 6px; border-radius: 3px; background: var(--border); margin: 6px 0 2px; max-width: 220px; overflow: hidden; }
+.progress span { display: block; height: 100%; background: var(--accent); border-radius: 3px; }
+.part-bill { display: inline-flex; align-items: center; gap: 4px; margin-left: 4px; }
+.part-bill input { padding: 4px 6px; font-size: 12px; }
+
+/* Chat actions: the "Claude proposes, you confirm" card under an answer */
+.action-card { margin-top: 8px; padding: 10px 12px; border: 1px solid var(--accent); border-radius: 10px;
+  background: var(--accent-soft); max-width: 420px; }
+.action-card.done { border-color: var(--border); }
+.action-card.skipped { opacity: .7; border-style: dashed; border-color: var(--border); }
+.action-card dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 6px 0; font-size: 13px; }
+.action-card dt { color: var(--muted); }
+.action-card dd { margin: 0; overflow-wrap: anywhere; }
+.action-card .row { margin: 4px 0 0; }

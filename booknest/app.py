@@ -27,7 +27,7 @@ import threading
 import time
 from contextlib import contextmanager
 import zipfile
-from datetime import date
+from datetime import date, datetime
 
 from flask import (Flask, Response, g, jsonify, redirect, render_template, request, send_file,
                    send_from_directory, session)
@@ -344,6 +344,38 @@ def create_bill(cid):
     bid = ledger.create_bill(cid, int(b["vendor_id"]), b.get("reference", ""), b["bill_date"],
                              b["due_date"], to_cents(b["amount"]), int(b["account_id"]))
     return jsonify({"id": bid})
+
+
+# ------------------------------------------------------------- bill-pay planner
+@app.get("/api/<int:cid>/bill-plan")
+def bill_plan(cid):
+    return jsonify(ledger.bill_plan(cid))
+
+
+@app.post("/api/<int:cid>/bill-plan/cushion")
+def bill_cushion(cid):
+    ledger.set_cash_cushion(cid, to_cents(body().get("cushion") or "0"))
+    return jsonify({"ok": True})
+
+
+@app.post("/api/<int:cid>/bills/pay-many")
+def pay_many(cid):
+    b = body()
+    n = ledger.pay_bills(cid, [int(x) for x in b.get("bill_ids") or []],
+                         b.get("date") or date.today().isoformat(), int(b["account_id"]))
+    return jsonify({"paid": n})
+
+
+# ------------------------------------------------------------ transfer matching
+@app.get("/api/<int:cid>/transfers")
+def transfers(cid):
+    return jsonify(ledger.find_transfers(cid))
+
+
+@app.post("/api/<int:cid>/transfers/match")
+def match_transfer(cid):
+    b = body()
+    return jsonify({"id": ledger.match_transfer(cid, int(b["out_id"]), int(b["in_id"]))})
 
 
 @app.post("/api/<int:cid>/bills/<int:bid>/pay")
@@ -714,6 +746,18 @@ def convert_estimate(cid, eid):
     return jsonify({"id": inv})
 
 
+@app.post("/api/<int:cid>/estimates/<int:eid>/invoice-part")
+def invoice_estimate_part(cid, eid):
+    """Progress billing. {"percent": "50"} bills half; no percent bills the rest."""
+    b = body()
+    today = date.today()
+    pct = b.get("percent")
+    inv = ledger.invoice_estimate_part(cid, eid, b.get("issue_date") or today.isoformat(),
+                                       b.get("due_date") or date.fromordinal(today.toordinal() + 30).isoformat(),
+                                       percent=None if pct in (None, "") else pct)
+    return jsonify({"id": inv})
+
+
 # -------------------------------------------------------------------- recurring
 @app.get("/api/<int:cid>/recurring")
 def recurring(cid):
@@ -838,24 +882,96 @@ def print_statement(cid, cust_id):
     return render_template("statement.html", st=ledger.customer_statement(cid, cust_id, start, end), fmt=fmt)
 
 
-@app.get("/api/backup")
-def backup():
-    """Download a .zip with the whole database AND every attached receipt.
-    sqlite's backup() copies the database safely even while the app is running."""
+def write_backup_zip(zip_path):
+    """Write a .zip with the whole database AND every attached receipt.
+    sqlite's backup() copies the database safely even while the app is running.
+    The caller must hold _db_lock (requests do automatically)."""
     fd, db_copy = tempfile.mkstemp(suffix=".db")
     os.close(fd)
-    dest = sqlite3.connect(db_copy)
-    ledger.db.backup(dest)
-    dest.close()
+    try:
+        dest = sqlite3.connect(db_copy)
+        ledger.db.backup(dest)
+        dest.close()
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.write(db_copy, "booknest.db")
+            for name in os.listdir(FILES_DIR):
+                z.write(os.path.join(FILES_DIR, name), f"booknest-attachments/{name}")
+    finally:
+        os.remove(db_copy)
+
+
+@app.get("/api/backup")
+def backup():
+    """Download a backup right now."""
     fd, zip_path = tempfile.mkstemp(suffix=".zip")
     os.close(fd)
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
-        z.write(db_copy, "booknest.db")
-        for name in os.listdir(FILES_DIR):
-            z.write(os.path.join(FILES_DIR, name), f"booknest-attachments/{name}")
-    os.remove(db_copy)
+    write_backup_zip(zip_path)
     return send_file(zip_path, as_attachment=True,
                      download_name=f"booknest-backup-{date.today().isoformat()}.zip")
+
+
+# ------------------------------------------------------------ automatic backups
+# A backup you have to remember to make is a backup you won't have. So BookNest
+# also saves one by itself: when it starts and then once a day, into a folder
+# next to the database (or BOOKNEST_BACKUPS). Only the newest KEEP_BACKUPS stay.
+# Tip: point BOOKNEST_BACKUPS at a synced folder (Dropbox, iCloud, OneDrive)
+# and your books are off this computer too.
+BACKUP_DIR = os.environ.get("BOOKNEST_BACKUPS",
+                            os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "booknest-backups"))
+KEEP_BACKUPS = 30
+BACKUP_NAME = re.compile(r"^booknest-\d{4}-\d{2}-\d{2}-\d{6}\.zip$")   # only files WE wrote
+
+
+def list_backups():
+    if not os.path.isdir(BACKUP_DIR):
+        return []
+    names = sorted((n for n in os.listdir(BACKUP_DIR) if BACKUP_NAME.match(n)), reverse=True)
+    return [{"name": n, "bytes": os.path.getsize(os.path.join(BACKUP_DIR, n)),
+             "made": datetime.fromtimestamp(os.path.getmtime(os.path.join(BACKUP_DIR, n))).isoformat(timespec="minutes")}
+            for n in names]
+
+
+def make_backup():
+    """Save one backup into BACKUP_DIR and delete the oldest beyond KEEP_BACKUPS.
+    Written to a temp name first and renamed, so a crash never leaves half a zip
+    that looks like a real backup."""
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    name = f"booknest-{datetime.now().strftime('%Y-%m-%d-%H%M%S')}.zip"
+    tmp = os.path.join(BACKUP_DIR, name + ".part")
+    write_backup_zip(tmp)
+    os.replace(tmp, os.path.join(BACKUP_DIR, name))
+    for old in list_backups()[KEEP_BACKUPS:]:
+        os.remove(os.path.join(BACKUP_DIR, old["name"]))
+    return name
+
+
+def auto_backup_loop(every_hours=24):
+    """Runs on a background thread for as long as the app runs."""
+    while True:
+        try:
+            with _db_lock:            # take our turn on the database like a request would
+                make_backup()
+        except Exception as exc:      # never let a full disk etc. kill the thread
+            app.logger.warning("Automatic backup failed: %s", exc)
+        time.sleep(every_hours * 3600)
+
+
+@app.get("/api/backups")
+def backups():
+    return jsonify({"folder": BACKUP_DIR, "keep": KEEP_BACKUPS, "backups": list_backups()})
+
+
+@app.post("/api/backups")
+def backup_now():
+    return jsonify({"name": make_backup()})
+
+
+@app.get("/api/backups/<name>")
+def backup_download(name):
+    # The name must look exactly like one of ours: no "../" tricks possible
+    if not BACKUP_NAME.match(name) or not os.path.isfile(os.path.join(BACKUP_DIR, name)):
+        return jsonify({"error": "Backup not found"}), 404
+    return send_file(os.path.join(BACKUP_DIR, name), as_attachment=True, download_name=name)
 
 
 @app.get("/api/<int:cid>/export/transactions.csv")
@@ -1044,6 +1160,7 @@ This packet is a summary for your accountant, not tax advice.
 def ask(cid):
     """Compute the numbers in code, then let Claude explain them."""
     start, end = _range()
+    accounts = ledger.list_accounts(cid)
     context = {
         "today": date.today().isoformat(),
         "profit_and_loss": ledger.profit_and_loss(cid, start, end),
@@ -1061,6 +1178,15 @@ def ask(cid):
         "unbilled_time": ledger.list_time(cid)["unbilled"],
         "estimated_tax_this_year": ledger.estimated_tax(cid, date.today().year),
         "late_fees_waiting": ledger.late_fee_preview(cid),
+        # Ids the chat may use when it proposes an action (see ai.check_action)
+        "choices": {
+            "customers": [{"id": c["id"], "name": c["name"]} for c in ledger.list_customers(cid)],
+            "expense_accounts": [{"id": a["id"], "name": a["name"]} for a in accounts if a["type"] == "expense"],
+            # money accounts: cash/bank (assets under 1200) and cards (liabilities under 2100)
+            "bank_accounts": [{"id": a["id"], "name": a["name"]} for a in accounts
+                              if (a["type"] == "asset" and a["code"] < "1200")
+                              or (a["type"] == "liability" and a["code"] < "2100")],
+        },
     }
     b = body()
     try:
@@ -1070,10 +1196,14 @@ def ask(cid):
         return jsonify({"error": str(exc)}), 400
     except Exception as exc:
         return jsonify({"error": f"AI request failed: {exc}"}), 502
-    return jsonify({"answer": answer})
+    return jsonify(answer)    # {"answer": markdown, "action": {...} or None}
 
 
 if __name__ == "__main__":
+    # Automatic daily backups (set BOOKNEST_AUTO_BACKUP=0 to turn them off).
+    # daemon=True: the thread quietly stops when the app stops.
+    if os.environ.get("BOOKNEST_AUTO_BACKUP", "1") != "0":
+        threading.Thread(target=auto_backup_loop, daemon=True).start()
     # debug=False by default; set FLASK_DEBUG=1 while developing.
     app.run(host="127.0.0.1", port=int(os.environ.get("PORT", 5000)),
             debug=os.environ.get("FLASK_DEBUG") == "1")

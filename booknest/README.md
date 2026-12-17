@@ -13,6 +13,7 @@ bills). All code here is original.
 - **Double-entry ledger**: every entry must balance. Money is stored as integer cents, never floats.
 - **Chart of accounts** with a starter set, plus your own accounts; click any account for its **register** (running balance)
 - **Bank/card import** from CSV or **OFX/QFX** (the “Quicken/Money” download most banks offer): keyword rules, duplicate detection, and a **review queue**
+- **Transfer matching** 🔁: money moved between your own accounts shows up in both bank files. The review queue spots the pairs (same amount, opposite direction, different accounts, within 4 days) and merges each into one transfer, so it isn't counted as income and an expense.
 - **Split transactions** ✂: share one payment between several categories (a Costco run = supplies + team lunch), with a live “left to assign” check
 - **Journal entries** for transfers and corrections, with a live debits = credits check
 - **Transaction search** by text, date range and account
@@ -27,7 +28,9 @@ bills). All code here is original.
 - **Customer statements**: a printable statement of account per customer (opening balance, activity, amount due)
 - **Time tracking** ⏱: a start/stop timer (it keeps running if you close the page, and shows in the sidebar) or hours typed in as `1.5` or `1:30`. **Bill these hours** turns a customer's unbilled time into an invoice, one line per entry. Voiding that invoice makes the hours billable again.
 - **Estimates (quotes)** that turn into invoices with one click
+- **Progress billing**: invoice part of an estimate now (a 40% deposit, a milestone) and the rest later. The estimate shows a bar of how much is invoiced, and the invoices always add up to the estimate to the cent. Voiding one of them makes that part billable again.
 - **Bills & vendors**, with partial payments; flag contractors as **1099** vendors
+- **What can I pay now?** 💸: open bills due in the next two weeks, oldest first, marked “safe to pay” while your bank balance stays above a cushion you choose. Tick and pay them all in one click.
 - **Inventory tracking** for physical products: receive stock, sell it on invoices (cost of goods sold is posted automatically at moving-average cost), stock counts that write off shrinkage, stock history, low-stock alerts, and an inventory value that ties to the balance sheet
 - **Mileage log**: record business trips and get the standard-mileage deduction per year, with a CSV export
 - **Snap a receipt** 📷: upload a photo or PDF of a receipt. With AI turned on, Claude reads the vendor, date, total and tax and suggests a category; you check the form, then save. The receipt is attached to the expense. (JPEG, PNG, GIF, WebP and PDF only; iPhone HEIC photos must be converted first.)
@@ -45,12 +48,14 @@ bills). All code here is original.
 - **Close the books** through a date so past periods can't be changed, plus an **audit log** of every change
 - **Accountant packet** 📦 (Reports page): one zip for the year with the P&L, balance sheet, trial balance, general ledger, unpaid invoices and bills, sales tax, 1099s, mileage, inventory, and every receipt, plus a README explaining each file
 - **One-click backup**: a zip of the database plus all attached receipts
+- **Automatic daily backups** 🛟: a backup when the app starts and every 24 hours, the newest 30 kept, listed with download links in Settings
 - **Optional password** so other people on your network can't open your books
 - **Search everything** with Ctrl+K (or `/`): customers, invoices, bills, products, accounts, transactions and pages
 - **Works on phones**: the sidebar folds into a ☰ menu
 - **Installable app** 📲: add BookNest to your phone's home screen or your computer's dock (Install in the browser's menu). It opens without a connection and shows a banner until you're back online. Only the app's own code is stored for offline use: your numbers always come live from the server.
 - **Dark/light mode**
 - **Optional AI (Claude)**: suggests categories for imported transactions (you still confirm them), reads receipts, and **chats about your books**: follow-up questions, answers in Markdown (tables, lists), any language, a copy button, and suggested questions to start. The chat is kept in your browser per company; ＋ New chat clears it.
+  **Do things by typing**: “I spent $42.50 on printer ink”, “Invoice Riverside $300 for website updates” or “Log 2 hours for Acme”. Claude proposes the entry as a card; nothing is saved until you press **Do it**, which goes through the same checks as the normal forms. Ids Claude didn't get from your books are thrown away.
 
 Upgrading from an earlier version? Just start the app. New database columns are added automatically.
 
@@ -72,6 +77,8 @@ To turn on AI, sign in with `ant auth login` (or set `ANTHROPIC_API_KEY`) and re
 | `BOOKNEST_FILES` | Folder for receipt attachments (default: `booknest-attachments` next to the database) |
 | `BOOKNEST_PASSWORD` | Turns on the login page with this password |
 | `BOOKNEST_SECRET` | Key that signs the login cookie. Set it so logins survive a restart. |
+| `BOOKNEST_BACKUPS` | Folder for automatic backups (default: `booknest-backups` next to the database). A synced folder (Dropbox, iCloud, OneDrive) keeps copies off this computer. |
+| `BOOKNEST_AUTO_BACKUP` | Set to `0` to turn automatic backups off |
 | `PORT` | Port to listen on (default 5000) |
 
 ```sh

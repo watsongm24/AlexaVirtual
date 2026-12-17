@@ -289,11 +289,26 @@ const views = {
 
   // ------------------------------------------------------------- review queue
   async review() {
-    const txns = await api(cap("/transactions?unreviewed=1"));
+    const [txns, transfers] = await Promise.all([api(cap("/transactions?unreviewed=1")), api(cap("/transfers"))]);
     if (!txns.length) return `<h1>Review queue</h1><div class="card">🎉 All caught up. Nothing to review.</div>`;
+    // Money moved between your own accounts shows up in BOTH files. Counting it
+    // as income + expense would inflate both, so offer to merge each pair.
+    const transferCard = transfers.length ? `
+      <div class="card" id="transferCard">
+        <h2>🔁 These look like transfers between your accounts</h2>
+        <p class="small muted">Same amount leaving one account and arriving in another within a few days. A transfer isn't income or an expense, so matching them keeps your profit right.</p>
+        <table><tr><th>Out of</th><th>Into</th><th class="num">Amount</th><th>Dates</th><th></th></tr>
+        ${transfers.map((p) => `<tr>
+          <td>${esc(p.from)}<div class="small muted">${esc(p.out_desc)}</div></td>
+          <td>${esc(p.to)}<div class="small muted">${esc(p.in_desc)}</div></td>
+          <td class="num">${money(p.amount)}</td>
+          <td class="small">${esc(p.out_date)}${p.in_date !== p.out_date ? ` → ${esc(p.in_date)}` : ""}</td>
+          <td><button class="small" data-transfer-out="${p.out_id}" data-transfer-in="${p.in_id}">Match as transfer</button></td></tr>`).join("")}
+        </table></div>` : "";
     return `
       <h1>Review queue</h1>
       <p class="muted">Imported transactions that no rule matched. Pick a category, and tick “remember” to create a rule so it's automatic next time.</p>
+      ${transferCard}
       <div class="card"><table>
         <tr><th>Date</th><th>Description</th><th class="num">Amount</th><th>Category</th><th></th></tr>
         ${txns.map((t) => {
@@ -422,9 +437,37 @@ const views = {
 
   // --------------------------------------------------------------------- bills
   async bills() {
-    const [vendors, bills] = await Promise.all([api(cap("/vendors")), api(cap("/bills"))]);
+    const [vendors, bills, plan] = await Promise.all([api(cap("/vendors")), api(cap("/bills")), api(cap("/bill-plan"))]);
+    const advice = { pay: `<span class="pill">✓ Safe to pay</span>`, wait: `<span class="pill warn">⏸ Wait</span>`,
+                     later: `<span class="pill muted-pill">Later</span>` };
+    const planCard = plan.rows.length ? `
+      <form class="card" id="billPlanForm">
+        <h2>What can I pay now?</h2>
+        <p class="small muted">Bills due in the next two weeks, oldest first, paid only while your bank balance stays above your cushion.
+          Money you're still waiting to receive isn't counted.</p>
+        <div class="grid">
+          ${stat("Cash in the bank", plan.cash, "", "muted")}
+          ${stat("Safe to pay now", plan.to_pay, `${plan.rows.filter((r) => r.advice === "pay").length} bill(s)`, "muted")}
+          ${stat("Cash left after", plan.after_paying, `cushion ${money(plan.cushion)}`, "muted")}
+        </div>
+        <table><tr><th></th><th>Vendor</th><th>Due</th><th class="num">Amount</th><th>Advice</th></tr>
+        ${plan.rows.map((r) => `<tr>
+          <td><input type="checkbox" name="bill" value="${r.bill_id}" ${r.advice === "pay" ? "checked" : ""} aria-label="Pay ${esc(r.vendor)} ${esc(r.reference)}"></td>
+          <td>${esc(r.vendor)} <span class="small muted">${esc(r.reference)}</span></td>
+          <td>${esc(r.due_date)}${r.overdue ? ` <span class="pill bad">overdue</span>` : ""}</td>
+          <td class="num">${money(r.amount)}</td>
+          <td>${advice[r.advice]} <div class="small muted">${esc(r.reason)}</div></td></tr>`).join("")}
+        </table>
+        <div class="row"><select name="account_id" title="Pay from">${accountOptions(BANKS)}</select>
+          <button style="flex:0 0 auto" id="payPlanned">Pay ticked bills</button></div>
+      </form>
+      <form class="card row" id="cushionForm">
+        <label class="small">Always keep at least <input name="cushion" value="${(plan.cushion / 100).toFixed(2)}" style="max-width:120px"> in the bank</label>
+        <button class="ghost" style="flex:0 0 auto">Save cushion</button>
+      </form>` : "";
     return `
       <h1>Bills &amp; vendors</h1>
+      ${planCard}
       <div class="two">
         <form class="card" id="billForm">
           <h2>Enter a bill</h2>
@@ -458,7 +501,8 @@ const views = {
   async estimates() {
     const [customers, ests] = await Promise.all([api(cap("/customers")), api(cap("/estimates"))]);
     state.items = await api(cap("/items"));
-    const pill = (e) => e.status === "invoiced" ? `<span class="pill">Invoiced · ${esc(e.invoice_number)}</span>`
+    const pill = (e) => e.status === "partial" ? `<span class="pill warn">Part invoiced</span>`
+      : e.status === "invoiced" ? `<span class="pill">Invoiced · ${esc(e.invoices.length > 1 ? e.invoices.join(", ") : e.invoice_number)}</span>`
       : e.status === "declined" ? `<span class="pill bad">Declined</span>`
       : e.expired ? `<span class="pill warn">Expired</span>` : `<span class="pill warn">Open</span>`;
     return `
@@ -478,11 +522,23 @@ const views = {
       </form>
       <div class="card"><table>
         <tr><th>#</th><th>Customer</th><th>Date</th><th>Valid until</th><th class="num">Total</th><th>Status</th><th></th></tr>
-        ${ests.map((e) => `<tr><td>${esc(e.number)}</td><td>${esc(e.customer_name)}</td><td>${esc(e.issue_date)}</td>
-          <td>${esc(e.expiry_date)}</td><td class="num">${money(e.total)}</td><td>${pill(e)}</td>
+        ${ests.map((e) => {
+          // Progress billing: how much of the estimate (before tax) is invoiced so far
+          const pct = e.subtotal ? Math.round((e.billed / e.subtotal) * 100) : 0;
+          const progress = e.status === "partial" ? `<div class="progress" role="img" aria-label="${pct}% invoiced">
+              <span style="width:${pct}%"></span></div>
+            <div class="small muted">${money(e.billed)} of ${money(e.subtotal)} invoiced (${pct}%) · ${esc(e.invoices.join(", "))}</div>` : "";
+          const partForm = `<span class="part-bill"><input class="est-pct" data-est-pct="${e.id}" value="${e.status === "partial" ? "" : "50"}"
+              placeholder="%" inputmode="decimal" aria-label="Percent to invoice now" style="max-width:60px">%
+            <button class="ghost small" data-est-part="${e.id}">Invoice part</button></span>`;
+          return `<tr><td>${esc(e.number)}</td><td>${esc(e.customer_name)}</td><td>${esc(e.issue_date)}</td>
+          <td>${esc(e.expiry_date)}</td><td class="num">${money(e.total)}</td><td>${pill(e)}${progress}</td>
           <td style="white-space:nowrap">${e.status === "open" ? `<button class="small" data-est-invoice="${e.id}">→ Invoice</button>
+            ${partForm}
             <button class="ghost small" data-est-status="declined" data-est-id="${e.id}">Declined</button>`
-            : e.status === "declined" ? `<button class="ghost small" data-est-status="open" data-est-id="${e.id}">Reopen</button>` : ""}</td></tr>`).join("") ||
+            : e.status === "partial" ? `<button class="small" data-est-rest="${e.id}">Invoice the rest</button> ${partForm}`
+            : e.status === "declined" ? `<button class="ghost small" data-est-status="open" data-est-id="${e.id}">Reopen</button>` : ""}</td></tr>`;
+        }).join("") ||
           `<tr><td colspan="7" class="muted">No estimates yet.</td></tr>`}
       </table></div>`;
   },
@@ -561,9 +617,24 @@ const views = {
 
   // ------------------------------------------------------------------ settings
   async settings() {
-    const s = await api(cap("/settings"));
+    const [s, bk] = await Promise.all([api(cap("/settings")), api("/api/backups")]);
+    const size = (b) => b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1e3))} KB`;
     return `
       <h1>Settings &amp; audit log</h1>
+      <div class="card" id="backupCard">
+        <h2>🛟 Backups</h2>
+        <p class="small muted">BookNest saves a copy of your books and receipts when it starts and every day after,
+          and keeps the newest ${bk.keep}. Folder: <code>${esc(bk.folder)}</code>
+          (set <code>BOOKNEST_BACKUPS</code> to a synced folder to keep copies off this computer).</p>
+        <div class="row"><button style="flex:0 0 auto" id="backupNow">Back up now</button>
+          <a class="button ghost" href="/api/backup" style="flex:0 0 auto">⬇ Download a fresh copy</a></div>
+        <table><tr><th>Saved</th><th class="num">Size</th><th></th></tr>
+        ${bk.backups.slice(0, 10).map((b) => `<tr><td>${esc(b.made.replace("T", " "))}</td><td class="num">${size(b.bytes)}</td>
+          <td><a href="/api/backups/${encodeURIComponent(b.name)}" download>⬇ Download</a></td></tr>`).join("") ||
+          `<tr><td colspan="3" class="muted">No automatic backups yet. Press “Back up now”.</td></tr>`}
+        </table>
+        ${bk.backups.length > 10 ? `<p class="small muted">…and ${bk.backups.length - 10} older.</p>` : ""}
+      </div>
       <form class="card" id="lockForm">
         <h2>Close the books</h2>
         <p class="small muted">After you file taxes for a period, close it so nothing dated on or before this day can be added, changed or deleted by accident.</p>
@@ -1010,8 +1081,57 @@ function chatMessage(m, i) {
     ${bot ? `<div class="avatar" aria-hidden="true">🪺</div>` : ""}
     <div class="msg-body">
       <div class="bubble ${bot ? "bot" : "user"} ${m.error ? "error" : ""}">${bot ? markdown(m.text) : esc(m.text).replace(/\n/g, "<br>")}</div>
+      ${bot && m.action ? actionCard(m, i) : ""}
       ${bot && !m.error ? `<div class="msg-actions"><button class="ghost small" data-copy="${i}" title="Copy answer">⧉ Copy</button></div>` : ""}
     </div></div>`;
+}
+
+// ------------------------------------------------------------- chat actions
+// Claude can PROPOSE an entry ("I spent $42 on ink"). It's shown as a card;
+// nothing is saved until you press "Do it", which calls the same endpoints
+// (and checks) as the normal forms. m.actionState: undefined | "done" | "skipped"
+const ACTION_LABELS = { record_expense: "Record expense", create_invoice: "Create invoice", add_time: "Log time" };
+function actionCard(m, i) {
+  const a = m.action;
+  const rows = [
+    ["Date", a.date],
+    a.customer && ["Customer", a.customer],
+    a.amount && ["Amount", money(Math.round(Number(a.amount) * 100))],
+    a.hours && ["Hours", a.hours],
+    a.account && ["Category", a.account],
+    a.bank && ["Paid from", a.bank],
+    a.description && ["Description", a.description],
+  ].filter(Boolean);
+  const status = m.actionState === "done" ? `<p class="small pos" role="status">✓ Saved${m.actionNote ? ` · ${esc(m.actionNote)}` : ""}</p>`
+    : m.actionState === "skipped" ? `<p class="small muted">Not saved</p>`
+    : `<div class="row"><button data-act-do="${i}">✓ Do it</button><button class="ghost" data-act-skip="${i}">Not now</button></div>`;
+  return `<div class="action-card ${m.actionState || ""}">
+    <div class="small muted">Proposed: <strong>${esc(ACTION_LABELS[a.type] || a.type)}</strong></div>
+    <dl>${rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
+    ${status}</div>`;
+}
+async function doChatAction(i) {
+  const m = state.chat[i], a = m.action;
+  if (a.type === "record_expense") {
+    await api(cap("/transactions"), { method: "POST", body: { date: a.date, description: a.description || "Expense",
+      amount: "-" + a.amount, bank_account_id: a.bank_account_id, category_account_id: a.account_id } });
+    m.actionNote = "in Transactions";
+  } else if (a.type === "create_invoice") {
+    const due = new Date(a.date + "T00:00:00"); due.setDate(due.getDate() + 30);
+    const r = await api(cap("/invoices"), { method: "POST", body: { customer_id: a.customer_id, issue_date: a.date,
+      due_date: due.toISOString().slice(0, 10), items: [{ description: a.description || "Services", quantity: "1", unit_price: a.amount }] } });
+    const inv = (await api(cap("/invoices"))).find((x) => x.id === r.id);
+    m.actionNote = inv ? `${inv.number}, due ${inv.due_date}` : "in Invoices";
+  } else if (a.type === "add_time") {
+    // Use the rate from this customer's most recent time entry, if any
+    const t = await api(cap("/time"));
+    const last = t.entries.find((e) => e.customer_id === a.customer_id);
+    await api(cap("/time"), { method: "POST", body: { customer_id: a.customer_id, date: a.date, hours: a.hours,
+      description: a.description, rate: last ? String(last.rate / 100) : "0" } });
+    m.actionNote = last ? `at ${money(last.rate)}/h` : "no rate yet: set it in Time tracking";
+  }
+  m.actionState = "done";
+  saveChat();
 }
 const chatKey = () => `chat:${state.company}`;
 function loadChat() {
@@ -1036,7 +1156,8 @@ async function sendChat(question) {
   try {
     const r = await fetch(cap("/ask"), { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ question, history }) }).then((x) => x.json());
-    state.chat.push(r.answer ? { role: "assistant", text: r.answer } : { role: "assistant", text: r.error || "No answer", error: true });
+    state.chat.push(r.answer ? { role: "assistant", text: r.answer, action: r.action || null }
+                             : { role: "assistant", text: r.error || "No answer", error: true });
   } catch (err) {
     state.chat.push({ role: "assistant", text: "Couldn't reach BookNest: " + err.message, error: true });
   }
@@ -1492,6 +1613,14 @@ async function handleSubmit(e) {
       toast("Invoice created");
       break;
     }
+    case "billPlanForm": {
+      const ids = [...f.querySelectorAll("[name=bill]:checked")].map((x) => Number(x.value));
+      if (!ids.length) return toast("Tick at least one bill", true);
+      const r = await post("/bills/pay-many", { bill_ids: ids, account_id: d.account_id });
+      toast(`Paid ${r.paid} bill(s)`);
+      break;
+    }
+    case "cushionForm": await post("/bill-plan/cushion", d); toast("Cushion saved"); break;
     case "askForm": return sendChat(d.question);   // sendChat re-renders itself
   }
   await refreshAccounts();
@@ -1516,6 +1645,30 @@ async function handleClick(e) {
   if (t.dataset.fcDays) { state.fcDays = Number(t.dataset.fcDays); return render(); }
   if (t.closest("#timerChip")) return go("time");
   if (t.dataset.suggest) return sendChat(t.dataset.suggest);
+  if (t.dataset.transferOut) {
+    await api(cap("/transfers/match"), { method: "POST", body: { out_id: Number(t.dataset.transferOut), in_id: Number(t.dataset.transferIn) } });
+    toast("Matched as a transfer");
+    return render();
+  }
+  if (t.id === "backupNow") {
+    await api("/api/backups", { method: "POST" });
+    toast("Backup saved");
+    return render();
+  }
+  if (t.dataset.estPart || t.dataset.estRest) {
+    const id = t.dataset.estPart || t.dataset.estRest;
+    const percent = t.dataset.estPart ? $(`[data-est-pct="${id}"]`).value.trim() : null;
+    if (t.dataset.estPart && !percent) return toast("Type a percent first", true);
+    const r = await api(cap(`/estimates/${id}/invoice-part`), { method: "POST", body: { percent } });
+    toast(`Invoice created`);
+    return render();
+  }
+  if (t.dataset.actDo) {
+    t.disabled = true;                                  // no double-saves on a double click
+    try { await doChatAction(Number(t.dataset.actDo)); toast("Saved"); } catch { t.disabled = false; return; }
+    return render();
+  }
+  if (t.dataset.actSkip) { state.chat[t.dataset.actSkip].actionState = "skipped"; saveChat(); return render(); }
   if (t.id === "newChat") { state.chat = []; saveChat(); return render(); }
   if (t.dataset.copy) {
     await navigator.clipboard.writeText(state.chat[t.dataset.copy].text).then(() => toast("Copied"), () => toast("Couldn't copy", true));
