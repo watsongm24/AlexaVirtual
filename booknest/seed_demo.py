@@ -1,0 +1,54 @@
+"""
+seed_demo.py - Fill a database with a made-up company so you can explore.
+
+    python seed_demo.py            # writes demo data into booknest.db
+Then start the app with `python app.py`.
+"""
+
+import os
+from datetime import date, timedelta
+
+from ledger import Ledger
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+lg = Ledger(os.environ.get("BOOKNEST_DB", os.path.join(HERE, "booknest.db")))
+cid = lg.create_company("Maple Street Design (demo)")
+A = lambda code: lg.account_by_code(cid, code)["id"]   # account id by code
+d = lambda days_ago: (date.today() - timedelta(days=days_ago)).isoformat()
+
+# Owner starts the business with $15,000
+lg.simple_entry(cid, d(170), "Owner investment", 1_500_000, A("1000"), A("3000"))
+
+# Rules so imports file themselves
+for kw, code in [("adobe", "6500"), ("google ads", "6000"), ("comcast", "6700"), ("stripe", "4000")]:
+    lg.add_rule(cid, kw, A(code))
+
+# Six months of recurring activity
+for month in range(6):
+    base = 165 - month * 30
+    lg.simple_entry(cid, d(base), "Rent - studio", -180_000, A("1000"), A("6400"))
+    lg.simple_entry(cid, d(base - 2), "Adobe Creative Cloud", -5_999, A("2000"), A("6500"))
+    lg.simple_entry(cid, d(base - 5), "Stripe payout", 220_000 + month * 35_000, A("1000"), A("4000"))
+    lg.simple_entry(cid, d(base - 9), "Google Ads", -40_000, A("2000"), A("6000"))
+
+# Customers and invoices (one paid, one open, one overdue)
+acme = lg.create_customer(cid, "Acme Bakery", "owner@acme.example")
+river = lg.create_customer(cid, "Riverside Dental", "office@riverside.example")
+i1 = lg.create_invoice(cid, acme, d(60), d(30), [{"description": "Logo design", "quantity": 1, "unit_price": "1800"}])
+lg.pay_invoice(cid, i1, d(35), A("1000"))
+lg.create_invoice(cid, river, d(45), d(15), [{"description": "Website pages", "quantity": 6, "unit_price": "350"}])
+lg.create_invoice(cid, acme, d(5), (date.today() + timedelta(days=25)).isoformat(),
+                  [{"description": "Menu redesign", "quantity": "12.5", "unit_price": "95"}])
+
+# A vendor bill
+printer = lg.create_vendor(cid, "Print Shop Co")
+lg.create_bill(cid, printer, "PS-2231", d(10), (date.today() + timedelta(days=20)).isoformat(), 42_500, A("5000"))
+
+# A bank import with a couple of unknown transactions for the review queue
+lg.import_bank_csv(cid, f"""Date,Description,Amount
+{d(3)},COMCAST BUSINESS,-129.99
+{d(2)},SQ *CORNER CAFE,-18.40
+{d(1)},Venmo transfer from J Smith,250.00
+""", A("1000"))
+
+print(f"Demo company #{cid} created. Run: python app.py")

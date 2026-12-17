@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BookNest - Bookkeeping you own</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <!-- Left sidebar: company picker + navigation -->
+  <aside class="sidebar">
+    <div class="brand">🪺 BookNest</div>
+    <label class="small muted" for="company">Company</label>
+    <select id="company"></select>
+    <button class="ghost small" id="newCompany">+ New company</button>
+    <nav id="nav">
+      <a data-view="dashboard" class="active">Dashboard</a>
+      <a data-view="transactions">Transactions</a>
+      <a data-view="review">Review queue <span id="reviewBadge" class="badge"></span></a>
+      <a data-view="invoices">Invoices &amp; customers</a>
+      <a data-view="bills">Bills &amp; vendors</a>
+      <a data-view="accounts">Chart of accounts</a>
+      <a data-view="reports">Reports</a>
+      <a data-view="ask">Ask your books ✨</a>
+    </nav>
+    <button class="ghost small" id="themeToggle">🌙 Dark mode</button>
+  </aside>
+
+  <main>
+    <div id="loader" class="loader hidden"><div class="spinner"></div></div>
+    <div id="toast" class="toast hidden"></div>
+    <!-- Each view is rendered into this element by app.js -->
+    <section id="view"></section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

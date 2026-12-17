@@ -1,0 +1,87 @@
+/* BookNest styles. Colors are CSS variables so dark mode is just a different
+   set of values on <html data-theme="dark">. */
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #6b7385;
+  --border: #e3e6ec; --accent: #2f7d5b; --accent-soft: #e3f2ea;
+  --danger: #c0392b; --warn: #b7791f; --income: #2f7d5b; --expense: #c4643a;
+  --radius: 10px;
+}
+[data-theme="dark"] {
+  --bg: #12151b; --panel: #1b2029; --text: #e7eaf0; --muted: #98a1b3;
+  --border: #2c3340; --accent: #4fbf8b; --accent-soft: #1f3a2e;
+  --danger: #ef6f62; --warn: #e0a84a; --income: #4fbf8b; --expense: #e58a5f;
+}
+* { box-sizing: border-box; }
+body { margin: 0; display: flex; min-height: 100vh; background: var(--bg); color: var(--text);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+
+/* Sidebar */
+.sidebar { width: 230px; flex-shrink: 0; background: var(--panel); border-right: 1px solid var(--border);
+  padding: 18px 14px; display: flex; flex-direction: column; gap: 8px; position: sticky; top: 0; height: 100vh; }
+.brand { font-size: 20px; font-weight: 700; margin-bottom: 10px; }
+nav { display: flex; flex-direction: column; margin: 12px 0; flex: 1; }
+nav a { padding: 8px 10px; border-radius: 8px; cursor: pointer; color: var(--text); }
+nav a:hover { background: var(--bg); }
+nav a.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.badge { background: var(--warn); color: #fff; border-radius: 10px; padding: 0 7px; font-size: 11px; }
+.badge:empty { display: none; }
+
+main { flex: 1; padding: 28px 34px; max-width: 1200px; }
+h1 { font-size: 22px; margin: 0 0 18px; }
+h2 { font-size: 16px; margin: 0 0 12px; }
+
+/* Cards and grids */
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; margin-bottom: 18px; }
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+@media (max-width: 900px) { .two { grid-template-columns: 1fr; } .sidebar { width: 190px; } }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 18px; margin-bottom: 18px; }
+.stat .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+.stat .value { font-size: 24px; font-weight: 700; margin-top: 4px; }
+
+/* Tables */
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
+th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+tr.total td { font-weight: 700; border-top: 2px solid var(--text); }
+.pos { color: var(--income); } .neg { color: var(--expense); }
+
+/* Forms */
+input, select, textarea, button { font: inherit; color: var(--text); }
+input, select, textarea { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; }
+textarea { width: 100%; min-height: 110px; font-family: ui-monospace, monospace; }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+.row > * { flex: 1 1 140px; }
+button { background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; cursor: pointer; font-weight: 600; }
+button:hover { filter: brightness(1.08); }
+button.ghost { background: transparent; color: var(--text); border: 1px solid var(--border); }
+button.small { padding: 4px 10px; font-size: 12px; }
+button.danger { background: var(--danger); }
+.muted { color: var(--muted); } .small { font-size: 12px; }
+.pill { font-size: 11px; padding: 1px 8px; border-radius: 10px; background: var(--accent-soft); color: var(--accent); }
+.pill.warn { background: #f8e7c8; color: #8a5a00; } .pill.bad { background: #f6d5d1; color: #8e2b20; }
+
+/* Simple bar chart (pure CSS, no library) */
+.chart { display: flex; align-items: flex-end; gap: 16px; height: 170px; padding-top: 10px; }
+.chart .m { flex: 1; display: flex; flex-direction: column; align-items: center; height: 100%; }
+.chart .bars { flex: 1; display: flex; align-items: flex-end; gap: 4px; width: 100%; justify-content: center; }
+.chart .bar { width: 16px; border-radius: 4px 4px 0 0; min-height: 2px; }
+.chart .in { background: var(--income); } .chart .out { background: var(--expense); }
+
+/* Loader + toast */
+.loader { position: fixed; inset: 0; background: rgba(0,0,0,.08); display: flex; align-items: center; justify-content: center; z-index: 10; }
+.spinner { width: 38px; height: 38px; border: 4px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.hidden { display: none !important; }
+.toast { position: fixed; bottom: 22px; right: 22px; background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 8px; z-index: 11; max-width: 420px; }
+.toast.error { background: var(--danger); color: #fff; }
+
+/* Chat for "Ask your books" */
+.chat { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+.bubble { max-width: 80%; padding: 10px 14px; border-radius: 14px; }
+.bubble.user { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
+.bubble.bot { align-self: flex-start; background: var(--panel); border: 1px solid var(--border); border-bottom-left-radius: 4px; }
+.bubble.bot h3 { font-size: 14px; margin: 6px 0; } .bubble.bot ul { margin: 4px 0; padding-left: 20px; }
+.typing span { display: inline-block; width: 6px; height: 6px; margin: 0 2px; background: var(--muted); border-radius: 50%; animation: blink 1.2s infinite; }
+.typing span:nth-child(2) { animation-delay: .2s; } .typing span:nth-child(3) { animation-delay: .4s; }
+@keyframes blink { 0%, 80%, 100% { opacity: .2; } 40% { opacity: 1; } }
