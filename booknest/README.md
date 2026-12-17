@@ -11,13 +11,19 @@ bills). All code here is original.
 ## Features
 - **Multiple companies** in one database
 - **Double-entry ledger**: every entry must balance. Money is stored as integer cents, never floats.
-- **Chart of accounts** with a starter set, plus your own accounts
+- **Chart of accounts** with a starter set, plus your own accounts; click any account for its **register** (running balance)
 - **Bank/card CSV import**: keyword rules, duplicate detection, and a **review queue**
-- **Invoices & customers** (Accounts Receivable), with overdue tracking
-- **Bills & vendors** (Accounts Payable)
-- **Reports**: Profit & Loss, Balance Sheet (with a balance check), Trial Balance, CSV export for your accountant
+- **Journal entries** for transfers and corrections, with a live debits = credits check
+- **Transaction search** by text, date range and account
+- **Invoices & customers**: products & services, **sales tax**, **partial payments**, a **printable invoice / PDF**, and overdue tracking
+- **Bills & vendors**, with partial payments
+- **Bank reconciliation**: tick items off your statement until the difference is $0.00. Reconciled entries are then locked so they can't be deleted.
+- **Reports**: Profit & Loss, Balance Sheet, **receivables & payables aging**, Trial Balance, and a CSV export for your accountant
+- **One-click backup** of the whole database
 - **Dark/light mode**
 - **Optional AI (Claude)**: suggests categories for imported transactions (you still confirm them) and answers questions about your books in plain English
+
+Upgrading from an earlier version? Just start the app. New database columns are added automatically.
 
 ## Run it
 ```sh
@@ -42,6 +48,7 @@ pip install pytest && python -m pytest tests
 | `app.py` | Flask JSON API (a thin layer over `ledger.py`) |
 | `ai.py` | Optional Claude helpers (categorize, ask) |
 | `static/` | Front end: plain HTML/CSS/JS, no build step |
+| `templates/invoice.html` | Printable invoice page |
 | `seed_demo.py` | Demo data |
 | `tests/` | pytest suite for the ledger |
 

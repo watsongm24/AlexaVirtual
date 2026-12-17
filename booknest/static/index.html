@@ -18,11 +18,14 @@
       <a data-view="transactions">Transactions</a>
       <a data-view="review">Review queue <span id="reviewBadge" class="badge"></span></a>
       <a data-view="invoices">Invoices &amp; customers</a>
+      <a data-view="products">Products &amp; services</a>
       <a data-view="bills">Bills &amp; vendors</a>
+      <a data-view="reconcile">Reconcile</a>
       <a data-view="accounts">Chart of accounts</a>
       <a data-view="reports">Reports</a>
       <a data-view="ask">Ask your books ✨</a>
     </nav>
+    <a href="/api/backup" class="small muted" style="text-align:center">⬇ Download backup</a>
     <button class="ghost small" id="themeToggle">🌙 Dark mode</button>
   </aside>
 
@@ -32,6 +35,20 @@
     <!-- Each view is rendered into this element by app.js -->
     <section id="view"></section>
   </main>
+
+  <!-- Pop-up used to record invoice and bill payments -->
+  <dialog id="payDialog">
+    <form id="payForm">
+      <h2 id="payTitle">Record payment</h2>
+      <label class="small">Amount <input name="amount" id="payAmount" required></label>
+      <label class="small">Date <input type="date" name="date" id="payDate" required></label>
+      <label class="small">Account <select name="account_id" id="payAccount"></select></label>
+      <div class="row" style="margin-top:12px">
+        <button type="button" class="ghost" onclick="this.closest('dialog').close()">Cancel</button>
+        <button>Save payment</button>
+      </div>
+    </form>
+  </dialog>
 
   <script src="/static/app.js"></script>
 </body>

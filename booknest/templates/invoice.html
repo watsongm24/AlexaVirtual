@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<!-- Printable invoice. Jinja auto-escapes every value inserted below. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{{ inv.number }} · {{ inv.company.name }}</title>
+  <style>
+    body { font: 14px/1.5 system-ui, sans-serif; color: #1d2330; max-width: 760px; margin: 40px auto; padding: 0 24px; }
+    header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 36px; }
+    h1 { margin: 0; font-size: 28px; letter-spacing: .02em; }
+    .muted { color: #6b7385; }
+    table { width: 100%; border-collapse: collapse; margin: 24px 0; }
+    th, td { padding: 8px 6px; border-bottom: 1px solid #e3e6ec; text-align: left; }
+    th { font-size: 12px; text-transform: uppercase; color: #6b7385; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .totals { margin-left: auto; width: 300px; }
+    .totals td { border: 0; padding: 4px 6px; }
+    .grand td { font-size: 18px; font-weight: 700; border-top: 2px solid #1d2330; }
+    .stamp { display: inline-block; padding: 4px 12px; border: 2px solid #2f7d5b; color: #2f7d5b; border-radius: 6px; font-weight: 700; transform: rotate(-4deg); }
+    button { background: #2f7d5b; color: #fff; border: 0; border-radius: 8px; padding: 8px 16px; cursor: pointer; font-weight: 600; }
+    @media print { .no-print { display: none; } body { margin: 0; } }
+  </style>
+</head>
+<body>
+  <p class="no-print"><button onclick="window.print()">🖨 Print / Save as PDF</button></p>
+  <header>
+    <div>
+      <h1>INVOICE</h1>
+      <div class="muted">{{ inv.number }}</div>
+    </div>
+    <div style="text-align:right">
+      <strong>{{ inv.company.name }}</strong><br>
+      {% if inv.status == 'paid' %}<span class="stamp">PAID</span>{% endif %}
+    </div>
+  </header>
+
+  <div style="display:flex; justify-content:space-between">
+    <div><div class="muted">Bill to</div><strong>{{ inv.customer.name }}</strong><br>{{ inv.customer.email or '' }}</div>
+    <div style="text-align:right">
+      <div><span class="muted">Issued:</span> {{ inv.issue_date }}</div>
+      <div><span class="muted">Due:</span> {{ inv.due_date }}</div>
+    </div>
+  </div>
+
+  <table>
+    <tr><th>Description</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Amount</th></tr>
+    {% for it in inv["items"] %}
+    <tr><td>{{ it.description }}</td><td class="num">{{ it.quantity }}</td>
+        <td class="num">${{ fmt(it.unit_price) }}</td><td class="num">${{ fmt(it.amount) }}</td></tr>
+    {% endfor %}
+  </table>
+
+  <table class="totals">
+    <tr><td>Subtotal</td><td class="num">${{ fmt(inv.subtotal) }}</td></tr>
+    {% if inv.tax %}<tr><td>Sales tax ({{ inv.tax_rate }}%)</td><td class="num">${{ fmt(inv.tax) }}</td></tr>{% endif %}
+    <tr><td>Total</td><td class="num">${{ fmt(inv.total) }}</td></tr>
+    {% if inv.paid %}<tr><td>Paid</td><td class="num">−${{ fmt(inv.paid) }}</td></tr>{% endif %}
+    <tr class="grand"><td>Balance due</td><td class="num">${{ fmt(inv.balance_due) }}</td></tr>
+  </table>
+
+  <p class="muted">Thank you for your business!</p>
+</body>
+</html>

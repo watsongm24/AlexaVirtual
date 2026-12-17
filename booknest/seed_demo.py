@@ -31,14 +31,21 @@ for month in range(6):
     lg.simple_entry(cid, d(base - 5), "Stripe payout", 220_000 + month * 35_000, A("1000"), A("4000"))
     lg.simple_entry(cid, d(base - 9), "Google Ads", -40_000, A("2000"), A("6000"))
 
+# Products & services
+logo = lg.create_item(cid, "Logo package", 180_000, A("4100"), "Logo design, 3 concepts + revisions")
+page = lg.create_item(cid, "Website page", 35_000, A("4100"), "Designed and built web page")
+prints = lg.create_item(cid, "Printed menus (box of 50)", 6_500, A("4000"))
+
 # Customers and invoices (one paid, one open, one overdue)
 acme = lg.create_customer(cid, "Acme Bakery", "owner@acme.example")
 river = lg.create_customer(cid, "Riverside Dental", "office@riverside.example")
-i1 = lg.create_invoice(cid, acme, d(60), d(30), [{"description": "Logo design", "quantity": 1, "unit_price": "1800"}])
+i1 = lg.create_invoice(cid, acme, d(60), d(30), [{"item_id": logo}])
 lg.pay_invoice(cid, i1, d(35), A("1000"))
-lg.create_invoice(cid, river, d(45), d(15), [{"description": "Website pages", "quantity": 6, "unit_price": "350"}])
+i2 = lg.create_invoice(cid, river, d(45), d(15), [{"item_id": page, "quantity": 6}])
+lg.pay_invoice(cid, i2, d(12), A("1000"), amount=50_000)     # a partial payment
 lg.create_invoice(cid, acme, d(5), (date.today() + timedelta(days=25)).isoformat(),
-                  [{"description": "Menu redesign", "quantity": "12.5", "unit_price": "95"}])
+                  [{"description": "Menu redesign (hours)", "quantity": "12.5", "unit_price": "95"},
+                   {"item_id": prints, "quantity": 4}], tax_rate="7")
 
 # A vendor bill
 printer = lg.create_vendor(cid, "Print Shop Co")
@@ -50,5 +57,10 @@ lg.import_bank_csv(cid, f"""Date,Description,Amount
 {d(2)},SQ *CORNER CAFE,-18.40
 {d(1)},Venmo transfer from J Smith,250.00
 """, A("1000"))
+
+# Reconcile checking through ~2 months ago, so the reconcile screen has history
+info = lg.reconcile_start(cid, A("1000"), d(60))
+lg.reconcile_finish(cid, A("1000"), d(60), info["beginning_balance"] + sum(l["amount"] for l in info["lines"]),
+                    [l["id"] for l in info["lines"]])
 
 print(f"Demo company #{cid} created. Run: python app.py")

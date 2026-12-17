@@ -1,15 +1,22 @@
 // app.js - BookNest front end (plain JavaScript, no build step).
 //
 // How it works:
-//   - `state` holds the current company and cached accounts.
+//   - `state` holds the current company, cached accounts/items, and the
+//     filters each screen remembers.
 //   - Each "view" is a function that fetches data from the Flask API and
-//     writes HTML into <section id="view">.
+//     returns HTML, which render() puts into <section id="view">.
 //   - All user-supplied text goes through esc() before it's put in HTML,
 //     so a transaction named "<script>" can't run code (XSS protection).
 
-const state = { company: null, accounts: [], ai: false, view: "dashboard", chat: [] };
+const state = {
+  company: null, accounts: [], items: [], ai: false, view: "dashboard", chat: [],
+  txFilter: {},            // transaction search filters
+  registerAccount: null,   // account shown in the register view
+  rec: null,               // reconciliation in progress
+};
 const $ = (sel) => document.querySelector(sel);
 const today = () => new Date().toISOString().slice(0, 10);
+const inDays = (n) => new Date(Date.now() + n * 864e5).toISOString().slice(0, 10);
 
 // ---------------------------------------------------------------- utilities
 function esc(s) {
@@ -18,9 +25,11 @@ function esc(s) {
 }
 // Cents (integer) -> "$1,234.56"
 function money(cents) {
-  const v = (cents || 0) / 100;
-  return v.toLocaleString(undefined, { style: "currency", currency: "USD" });
+  return ((cents || 0) / 100).toLocaleString(undefined, { style: "currency", currency: "USD" });
 }
+// "1,234.56" -> 123456 cents (for live totals in the browser; the server re-checks)
+const cents = (text) => Math.round(parseFloat(String(text).replace(/[$,]/g, "")) * 100) || 0;
+
 function toast(msg, isError = false) {
   const t = $("#toast");
   t.textContent = msg;
@@ -48,18 +57,26 @@ async function api(path, options = {}) {
   }
 }
 const cap = (p) => `/api/${state.company}${p}`; // company-scoped API path
-// Read all named inputs inside a form element into an object
 const formData = (el) => Object.fromEntries(new FormData(el).entries());
+const qs = (obj) => new URLSearchParams(Object.entries(obj).filter(([, v]) => v)).toString();
 
 // <option> lists for account pickers, optionally filtered by type
-function accountOptions(types, selected) {
-  return state.accounts
+function accountOptions(types, selected, blank) {
+  return (blank ? `<option value="">${blank}</option>` : "") + state.accounts
     .filter((a) => !types || types.includes(a.type))
-    .map((a) => `<option value="${a.id}" ${a.id === selected ? "selected" : ""}>${esc(a.code)} · ${esc(a.name)}</option>`)
+    .map((a) => `<option value="${a.id}" ${String(a.id) === String(selected) ? "selected" : ""}>${esc(a.code)} · ${esc(a.name)}</option>`)
     .join("");
 }
 const BANKS = ["asset", "liability"];          // where money moves in/out
 const CATEGORIES = ["income", "expense", "equity"];
+// Bank & card accounts (not A/R or A/P, which are handled by invoices/bills)
+const bankAccounts = () => state.accounts.filter((a) =>
+  (a.type === "asset" && a.code < "1200") || (a.type === "liability" && a.code === "2000"));
+
+const statusPill = (doc) => doc.status === "paid" ? `<span class="pill">Paid</span>`
+  : doc.overdue ? `<span class="pill bad">Overdue</span>`
+  : doc.status === "partial" ? `<span class="pill warn">Partly paid</span>`
+  : `<span class="pill warn">Open</span>`;
 
 // ------------------------------------------------------------- tiny Markdown
 // Enough Markdown for AI answers: headings, bold, bullets, paragraphs.
@@ -112,7 +129,8 @@ const views = {
 
   // ------------------------------------------------------------- transactions
   async transactions() {
-    const txns = await api(cap("/transactions"));
+    const f = state.txFilter;
+    const txns = await api(cap("/transactions?" + qs(f)));
     return `
       <h1>Transactions</h1>
       <div class="two">
@@ -136,9 +154,30 @@ const views = {
           <button>Import</button>
         </form>
       </div>
-      <div class="card"><h2>Journal</h2>
+
+      <form class="card" id="journalForm">
+        <h2>Journal entry <span class="small muted">for anything else: transfers, corrections, depreciation…</span></h2>
+        <div class="row"><input type="date" name="date" value="${today()}" required style="max-width:170px">
+          <input name="description" placeholder="Description" required></div>
+        <div id="jLines">${journalLine()}${journalLine()}</div>
         <div class="row" style="justify-content:space-between">
-          <span class="small muted">${txns.length} most recent</span>
+          <button type="button" class="ghost small" id="addJLine" style="flex:0 0 auto">+ Line</button>
+          <span id="jDiff" class="small"></span>
+        </div>
+        <button>Post entry</button>
+      </form>
+
+      <div class="card"><h2>Journal</h2>
+        <form id="txSearch" class="row">
+          <input name="q" placeholder="Search description…" value="${esc(f.q)}">
+          <input type="date" name="start" value="${esc(f.start)}" title="From">
+          <input type="date" name="end" value="${esc(f.end)}" title="To">
+          <select name="account_id">${accountOptions(null, f.account_id, "All accounts")}</select>
+          <button>Search</button>
+          <button type="button" class="ghost" id="clearSearch">Clear</button>
+        </form>
+        <div class="row" style="justify-content:space-between">
+          <span class="small muted">${txns.length} transaction(s)</span>
           <a href="${cap("/export/transactions.csv")}"><button type="button" class="ghost small">⬇ Export CSV for accountant</button></a>
         </div>
         ${txnTable(txns, true)}
@@ -170,6 +209,7 @@ const views = {
   // ------------------------------------------------------------------ invoices
   async invoices() {
     const [customers, invoices] = await Promise.all([api(cap("/customers")), api(cap("/invoices"))]);
+    state.items = await api(cap("/items"));
     return `
       <h1>Invoices &amp; customers</h1>
       <div class="two">
@@ -178,9 +218,11 @@ const views = {
           ${customers.length ? `
           <div class="row"><select name="customer_id">${customers.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join("")}</select></div>
           <div class="row"><label class="small">Issued <input type="date" name="issue_date" value="${today()}"></label>
-            <label class="small">Due <input type="date" name="due_date" value="${new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10)}"></label></div>
+            <label class="small">Due <input type="date" name="due_date" value="${inDays(30)}"></label></div>
           <div id="items">${itemRow()}</div>
-          <div class="row"><button type="button" class="ghost small" id="addItem">+ Line item</button></div>
+          <div class="row"><button type="button" class="ghost small" id="addItem" style="flex:0 0 auto">+ Line item</button>
+            <label class="small" style="text-align:right">Sales tax % <input name="tax_rate" id="taxRate" value="0" style="max-width:80px"></label></div>
+          <div class="totals-box small" id="invTotals"></div>
           <button>Create invoice</button>` : `<p class="muted">Add a customer first →</p>`}
         </form>
         <div class="card">
@@ -190,13 +232,34 @@ const views = {
         </div>
       </div>
       <div class="card"><h2>All invoices</h2><table>
-        <tr><th>#</th><th>Customer</th><th>Issued</th><th>Due</th><th class="num">Total</th><th>Status</th><th></th></tr>
+        <tr><th>#</th><th>Customer</th><th>Issued</th><th>Due</th><th class="num">Total</th><th class="num">Balance due</th><th>Status</th><th></th></tr>
         ${invoices.map((i) => `<tr>
-          <td>${esc(i.number)}</td><td>${esc(i.customer_name)}</td><td>${esc(i.issue_date)}</td><td>${esc(i.due_date)}</td>
-          <td class="num">${money(i.total)}</td>
-          <td>${i.status === "paid" ? `<span class="pill">Paid</span>` : i.overdue ? `<span class="pill bad">Overdue</span>` : `<span class="pill warn">Open</span>`}</td>
-          <td>${i.status === "open" ? `<button class="small" data-payinv="${i.id}">Record payment</button>` : ""}</td></tr>`).join("")}
+          <td><a href="/invoice/${state.company}/${i.id}" target="_blank" title="Open printable invoice">${esc(i.number)}</a></td>
+          <td>${esc(i.customer_name)}</td><td>${esc(i.issue_date)}</td><td>${esc(i.due_date)}</td>
+          <td class="num">${money(i.total)}</td><td class="num">${money(i.balance_due)}</td>
+          <td>${statusPill(i)}</td>
+          <td>${i.balance_due > 0 ? `<button class="small" data-pay="invoice" data-id="${i.id}" data-due="${i.balance_due}" data-label="${esc(i.number)}">Receive payment</button>` : ""}</td></tr>`).join("")}
       </table></div>`;
+  },
+
+  // ------------------------------------------------------- products & services
+  async products() {
+    state.items = await api(cap("/items"));
+    return `
+      <h1>Products &amp; services</h1>
+      <p class="muted">Save the things you sell so invoices fill in the description and price for you. Each one can post to its own income account.</p>
+      <div class="two">
+        <form class="card" id="itemForm"><h2>New product or service</h2>
+          <div class="row"><input name="name" placeholder="Name" required><input name="price" placeholder="Price" required></div>
+          <input name="description" placeholder="Description shown on invoices" style="width:100%;margin-bottom:8px">
+          <div class="row"><select name="income_account_id">${accountOptions(["income"])}</select><button>Add</button></div>
+        </form>
+        <div class="card"><table>
+          <tr><th>Name</th><th>Income account</th><th class="num">Price</th></tr>
+          ${state.items.map((it) => `<tr><td>${esc(it.name)}<div class="small muted">${esc(it.description)}</div></td>
+            <td>${esc(it.account_name)}</td><td class="num">${money(it.price)}</td></tr>`).join("") || `<tr><td class="muted">Nothing yet.</td></tr>`}
+        </table></div>
+      </div>`;
   },
 
   // --------------------------------------------------------------------- bills
@@ -211,7 +274,7 @@ const views = {
           <div class="row"><select name="vendor_id">${vendors.map((v) => `<option value="${v.id}">${esc(v.name)}</option>`).join("")}</select>
             <input name="reference" placeholder="Vendor's bill #"></div>
           <div class="row"><label class="small">Bill date <input type="date" name="bill_date" value="${today()}"></label>
-            <label class="small">Due <input type="date" name="due_date" value="${new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10)}"></label></div>
+            <label class="small">Due <input type="date" name="due_date" value="${inDays(30)}"></label></div>
           <div class="row"><input name="amount" placeholder="Amount" required><select name="account_id">${accountOptions(["expense", "asset"])}</select></div>
           <button>Save bill</button>` : `<p class="muted">Add a vendor first →</p>`}
         </form>
@@ -222,12 +285,53 @@ const views = {
         </div>
       </div>
       <div class="card"><h2>All bills</h2><table>
-        <tr><th>Vendor</th><th>Ref</th><th>Category</th><th>Due</th><th class="num">Amount</th><th>Status</th><th></th></tr>
+        <tr><th>Vendor</th><th>Ref</th><th>Category</th><th>Due</th><th class="num">Amount</th><th class="num">Balance due</th><th>Status</th><th></th></tr>
         ${bills.map((b) => `<tr>
           <td>${esc(b.vendor_name)}</td><td>${esc(b.reference)}</td><td>${esc(b.account_name)}</td><td>${esc(b.due_date)}</td>
-          <td class="num">${money(b.total)}</td>
-          <td>${b.status === "paid" ? `<span class="pill">Paid</span>` : b.overdue ? `<span class="pill bad">Overdue</span>` : `<span class="pill warn">Open</span>`}</td>
-          <td>${b.status === "open" ? `<button class="small" data-paybill="${b.id}">Pay</button>` : ""}</td></tr>`).join("")}
+          <td class="num">${money(b.total)}</td><td class="num">${money(b.balance_due)}</td>
+          <td>${statusPill(b)}</td>
+          <td>${b.balance_due > 0 ? `<button class="small" data-pay="bill" data-id="${b.id}" data-due="${b.balance_due}" data-label="bill ${esc(b.reference)}">Pay</button>` : ""}</td></tr>`).join("")}
+      </table></div>`;
+  },
+
+  // ----------------------------------------------------------------- reconcile
+  async reconcile() {
+    const history = await api(cap("/reconciliations"));
+    const r = state.rec;
+    let body = "";
+    if (r?.data) {
+      body = `
+        <div class="card">
+          <h2>${esc(r.data.account.name)} · statement ending ${esc(r.date)}</h2>
+          <p class="small muted">Tick every transaction that appears on your statement. When the difference is $0.00, you're done.</p>
+          <table>
+            <tr><th></th><th>Date</th><th>Description</th><th class="num">Amount</th></tr>
+            ${r.data.lines.map((l) => `<tr>
+              <td><input type="checkbox" class="recLine" value="${l.id}" data-amount="${l.amount}" ${r.checked.has(l.id) ? "checked" : ""}></td>
+              <td>${esc(l.date)}</td><td>${esc(l.description)}</td>
+              <td class="num ${l.amount < 0 ? "neg" : "pos"}">${money(l.amount)}</td></tr>`).join("") ||
+              `<tr><td colspan="4" class="muted">No uncleared transactions up to this date.</td></tr>`}
+          </table>
+          <div class="totals-box" id="recSummary"></div>
+          <div class="row"><button type="button" class="ghost" id="recCancel" style="flex:0 0 auto">Cancel</button>
+            <button type="button" id="recFinish" style="flex:0 0 auto">Finish reconciliation</button></div>
+        </div>`;
+    }
+    return `
+      <h1>Reconcile</h1>
+      <p class="muted">Check your books against a bank or credit card statement, so you know every transaction is recorded once and only once.</p>
+      <form class="card row" id="recForm">
+        <select name="account_id">${bankAccounts().map((a) => `<option value="${a.id}" ${String(r?.account_id) === String(a.id) ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</select>
+        <label class="small">Statement end date <input type="date" name="date" value="${esc(r?.date || today())}"></label>
+        <input name="balance" placeholder="Statement ending balance" value="${esc(r?.balance || "")}" required>
+        <button>Start</button>
+      </form>
+      ${body}
+      <div class="card"><h2>History</h2><table>
+        <tr><th>Account</th><th>Statement date</th><th class="num">Balance</th><th class="num">Items</th></tr>
+        ${history.map((h) => `<tr><td>${esc(h.account_name)}</td><td>${esc(h.statement_date)}</td>
+          <td class="num">${money(h.statement_balance)}</td><td class="num">${h.items}</td></tr>`).join("") ||
+          `<tr><td colspan="4" class="muted">No reconciliations yet.</td></tr>`}
       </table></div>`;
   },
 
@@ -239,11 +343,11 @@ const views = {
     return `
       <h1>Chart of accounts</h1>
       <div class="two">
-        <div class="card"><table>
+        <div class="card"><p class="small muted">Click an account to see its register.</p><table>
           <tr><th>Code</th><th>Name</th><th class="num">Balance</th></tr>
           ${groups.map((g) => `<tr><td colspan="3"><strong>${g[0].toUpperCase() + g.slice(1)}</strong></td></tr>` +
             state.accounts.filter((a) => a.type === g).map((a) =>
-              `<tr><td>${esc(a.code)}</td><td>${esc(a.name)}</td><td class="num">${money(a.balance)}</td></tr>`).join("")).join("")}
+              `<tr><td>${esc(a.code)}</td><td><span class="link" data-register="${a.id}">${esc(a.name)}</span></td><td class="num">${money(a.balance)}</td></tr>`).join("")).join("")}
         </table></div>
         <div>
           <form class="card" id="accountForm"><h2>Add account</h2>
@@ -259,12 +363,29 @@ const views = {
       </div>`;
   },
 
+  // ----------------------------------------------------- one account's register
+  async register() {
+    const reg = await api(cap(`/accounts/${state.registerAccount}/register`));
+    return `
+      <h1>${esc(reg.account.code)} · ${esc(reg.account.name)}</h1>
+      <p><button class="ghost small" onclick="go('accounts')">← Chart of accounts</button></p>
+      <div class="card"><table>
+        <tr><th>Date</th><th>Description</th><th class="num">Amount</th><th class="num">Balance</th><th></th></tr>
+        ${reg.rows.map((r) => `<tr><td>${esc(r.date)}</td><td>${esc(r.description)}</td>
+          <td class="num ${r.amount < 0 ? "neg" : ""}">${money(r.amount)}</td><td class="num">${money(r.balance)}</td>
+          <td>${r.reconciliation_id ? `<span class="pill" title="Reconciled">R</span>` : ""}</td></tr>`).join("") ||
+          `<tr><td colspan="5" class="muted">No activity.</td></tr>`}
+        <tr class="total"><td colspan="3">Ending balance</td><td class="num">${money(reg.closing_balance)}</td><td></td></tr>
+      </table></div>`;
+  },
+
   // ------------------------------------------------------------------- reports
   async reports() {
     const start = state.rStart || `${new Date().getFullYear()}-01-01`;
     const end = state.rEnd || today();
     const q = `?start=${start}&end=${end}`;
-    const [pnl, bs] = await Promise.all([api(cap("/reports/pnl" + q)), api(cap("/reports/balance" + q))]);
+    const [pnl, bs, ar, ap, tb] = await Promise.all(
+      ["pnl", "balance", "receivable", "payable", "trial"].map((n) => api(cap(`/reports/${n}${q}`))));
     const rows = (list) => list.map((r) => `<tr><td>${esc(r.name)}</td><td class="num">${money(r.balance)}</td></tr>`).join("");
     return `
       <h1>Reports</h1>
@@ -290,7 +411,16 @@ const views = {
           <tr><th colspan="2">Equity</th></tr>${rows(bs.equity)}
           <tr class="total"><td>Total liabilities + equity</td><td class="num">${money(bs.total_liabilities + bs.total_equity)}</td></tr>
         </table></div>
-      </div>`;
+      </div>
+      ${agingTable("Who owes you (receivables aging)", ar)}
+      ${agingTable("Who you owe (payables aging)", ap)}
+      <div class="card"><h2>Trial balance <span class="small muted">as of ${end}</span>
+        ${tb.balanced ? `<span class="pill">debits = credits ✓</span>` : `<span class="pill bad">out of balance</span>`}</h2><table>
+        <tr><th>Account</th><th class="num">Debit</th><th class="num">Credit</th></tr>
+        ${tb.rows.map((r) => `<tr><td>${esc(r.code)} · ${esc(r.name)}</td>
+          <td class="num">${r.raw > 0 ? money(r.raw) : ""}</td><td class="num">${r.raw < 0 ? money(-r.raw) : ""}</td></tr>`).join("")}
+        <tr class="total"><td>Totals</td><td class="num">${money(tb.total_debits)}</td><td class="num">${money(tb.total_credits)}</td></tr>
+      </table></div>`;
   },
 
   // ----------------------------------------------------------------------- ask
@@ -301,20 +431,39 @@ const views = {
       <p class="muted small">Numbers are calculated by BookNest first. Claude only explains them, so it doesn't do the math itself.</p>
       <div class="chat" id="chat">${state.chat.map((m) =>
         `<div class="bubble ${m.role}">${m.role === "bot" ? markdown(m.text) : esc(m.text)}</div>`).join("")}</div>
-      <form id="askForm" class="row"><input name="question" placeholder="e.g. What were my biggest expenses this year?" required ${state.ai ? "" : "disabled"}><button ${state.ai ? "" : "disabled"}>Ask</button></form>`;
+      <form id="askForm" class="row"><input name="question" placeholder="e.g. Who owes me the most money?" required ${state.ai ? "" : "disabled"}><button ${state.ai ? "" : "disabled"}>Ask</button></form>`;
   },
 };
 
 // Small HTML builders reused by several views
-function stat(label, cents, note = "") {
+function stat(label, value, note = "") {
   return `<div class="card stat"><div class="label">${label}</div>
-    <div class="value ${cents < 0 ? "neg" : ""}">${money(cents)}</div>
+    <div class="value ${value < 0 ? "neg" : ""}">${money(value)}</div>
     ${note ? `<div class="small neg">${note}</div>` : ""}</div>`;
 }
 function itemRow() {
-  return `<div class="row item"><input class="d" placeholder="Description"><input class="q" value="1" style="max-width:70px"><input class="p" placeholder="Price"></div>`;
+  const opts = state.items.map((it) => `<option value="${it.id}" data-desc="${esc(it.description || it.name)}" data-price="${it.price}">${esc(it.name)}</option>`).join("");
+  return `<div class="row item">
+    ${state.items.length ? `<select class="itemSel" style="flex:1 1 110px"><option value="">Custom…</option>${opts}</select>` : ""}
+    <input class="d" placeholder="Description" style="flex:2 1 140px">
+    <input class="q" value="1" title="Quantity" style="flex:0 0 55px">
+    <input class="p" placeholder="Price" style="flex:0 0 85px"></div>`;
+}
+function journalLine() {
+  return `<div class="row jLine"><select class="ja">${accountOptions(null)}</select>
+    <input class="jd" placeholder="Debit" style="flex:0 0 120px"><input class="jc" placeholder="Credit" style="flex:0 0 120px"></div>`;
+}
+function agingTable(title, a) {
+  const cols = a.buckets;
+  return `<div class="card"><h2>${title}</h2><table>
+    <tr><th>Name</th>${cols.map((c) => `<th class="num">${c === "current" ? "Not yet due" : c + " days"}</th>`).join("")}<th class="num">Total</th></tr>
+    ${a.rows.map((r) => `<tr><td>${esc(r.name)}</td>${cols.map((c) => `<td class="num">${r[c] ? money(r[c]) : ""}</td>`).join("")}
+      <td class="num">${money(r.total)}</td></tr>`).join("") || `<tr><td colspan="7" class="muted">Nothing outstanding.</td></tr>`}
+    <tr class="total"><td>Total</td>${cols.map((c) => `<td class="num">${money(a.totals[c])}</td>`).join("")}<td class="num">${money(a.totals.total)}</td></tr>
+  </table></div>`;
 }
 function txnTable(txns, deletable) {
+  const locked = ["invoice", "payment", "bill", "bill-payment"];
   return `<table><tr><th>Date</th><th>Description</th><th>Accounts</th><th class="num">Debit</th><th class="num">Credit</th><th></th></tr>
     ${txns.map((t) => `<tr>
       <td>${esc(t.date)}</td>
@@ -322,9 +471,54 @@ function txnTable(txns, deletable) {
       <td>${t.lines.map((l) => esc(l.name)).join("<br>")}</td>
       <td class="num">${t.lines.map((l) => (l.amount > 0 ? money(l.amount) : "")).join("<br>")}</td>
       <td class="num">${t.lines.map((l) => (l.amount < 0 ? money(-l.amount) : "")).join("<br>")}</td>
-      <td>${deletable && !["invoice", "payment", "bill", "bill-payment"].includes(t.source) ? `<button class="ghost small" data-del="${t.id}">✕</button>` : ""}</td>
+      <td>${deletable && !locked.includes(t.source) && !t.lines.some((l) => l.reconciliation_id)
+        ? `<button class="ghost small" data-del="${t.id}">✕</button>` : ""}</td>
     </tr>`).join("")}</table>`;
 }
+
+// --------------------------------------------------------- live calculations
+// These only update numbers on screen; the server does the real math.
+function updateInvoiceTotals() {
+  const box = $("#invTotals");
+  if (!box) return;
+  const sub = [...document.querySelectorAll("#items .item")].reduce((sum, r) =>
+    sum + Math.round((parseFloat(r.querySelector(".q").value) || 0) * cents(r.querySelector(".p").value)), 0);
+  const tax = Math.round(sub * (parseFloat($("#taxRate").value) || 0) / 100);
+  box.innerHTML = `<div>Subtotal ${money(sub)}</div>${tax ? `<div>Tax ${money(tax)}</div>` : ""}<div><strong>Total ${money(sub + tax)}</strong></div>`;
+}
+function updateJournalDiff() {
+  const el = $("#jDiff");
+  if (!el) return;
+  let dr = 0, cr = 0;
+  document.querySelectorAll(".jLine").forEach((r) => { dr += cents(r.querySelector(".jd").value); cr += cents(r.querySelector(".jc").value); });
+  el.innerHTML = dr === cr ? `<span class="diff-ok">Balanced: ${money(dr)}</span>`
+    : `<span class="diff-bad">Debits ${money(dr)} ≠ credits ${money(cr)}</span>`;
+}
+function updateRecSummary() {
+  const r = state.rec, box = $("#recSummary");
+  if (!r?.data || !box) return;
+  const cleared = r.data.beginning_balance + [...document.querySelectorAll(".recLine:checked")]
+    .reduce((s, c) => s + Number(c.dataset.amount), 0);
+  const diff = cents(r.balance) - cleared;
+  box.innerHTML = `<div>Beginning balance ${money(r.data.beginning_balance)}</div>
+    <div>Cleared balance ${money(cleared)}</div><div>Statement balance ${money(cents(r.balance))}</div>
+    <div class="${diff === 0 ? "diff-ok" : "diff-bad"}">Difference ${money(diff)}</div>`;
+  $("#recFinish").disabled = diff !== 0;
+}
+document.addEventListener("input", () => { updateInvoiceTotals(); updateJournalDiff(); });
+document.addEventListener("change", (e) => {
+  const t = e.target;
+  if (t.classList.contains("itemSel")) {          // picked a product: fill in its details
+    const o = t.selectedOptions[0], row = t.closest(".item");
+    if (o.value) { row.querySelector(".d").value = o.dataset.desc; row.querySelector(".p").value = (o.dataset.price / 100).toFixed(2); }
+    updateInvoiceTotals();
+  }
+  if (t.classList.contains("recLine")) {
+    const id = Number(t.value);
+    t.checked ? state.rec.checked.add(id) : state.rec.checked.delete(id);
+    updateRecSummary();
+  }
+});
 
 // ============================================================ event handling
 // One listener for the whole page ("event delegation"): it works for
@@ -337,10 +531,32 @@ document.addEventListener("submit", async (e) => {
     case "quickForm": await post("/transactions", d); toast("Saved"); break;
     case "customerForm": await post("/customers", d); break;
     case "vendorForm": await post("/vendors", d); break;
+    case "itemForm": await post("/items", d); toast("Saved"); break;
     case "billForm": await post("/bills", d); toast("Bill saved"); break;
     case "accountForm": await post("/accounts", d); break;
     case "ruleForm": await post("/rules", d); toast("Rule added"); break;
     case "rangeForm": state.rStart = d.start; state.rEnd = d.end; break;
+    case "txSearch": state.txFilter = d; break;
+    case "recForm": {
+      const data = await api(cap(`/reconcile?account_id=${d.account_id}&date=${d.date}`));
+      state.rec = { account_id: d.account_id, date: d.date, balance: d.balance, data, checked: new Set() };
+      break;
+    }
+    case "journalForm": {
+      const lines = [...document.querySelectorAll(".jLine")]
+        .map((r) => ({ account_id: r.querySelector(".ja").value, debit: r.querySelector(".jd").value, credit: r.querySelector(".jc").value }))
+        .filter((l) => l.debit || l.credit);
+      await post("/transactions", { date: d.date, description: d.description, lines });
+      toast("Entry posted");
+      break;
+    }
+    case "payForm": {
+      const dlg = $("#payDialog");
+      await post(`/${dlg.dataset.kind}s/${dlg.dataset.id}/pay`, d);
+      dlg.close();
+      toast("Payment recorded");
+      break;
+    }
     case "importForm": {
       const file = $("#csvFile").files[0];
       if (!file) return toast("Choose a CSV file first", true);
@@ -349,9 +565,10 @@ document.addEventListener("submit", async (e) => {
       break;
     }
     case "invoiceForm": {
-      const items = [...document.querySelectorAll("#items .item")]
-        .map((r) => ({ description: r.querySelector(".d").value, quantity: r.querySelector(".q").value, unit_price: r.querySelector(".p").value }))
-        .filter((i) => i.unit_price);
+      const items = [...document.querySelectorAll("#items .item")].map((r) => ({
+        item_id: r.querySelector(".itemSel")?.value || null,
+        description: r.querySelector(".d").value, quantity: r.querySelector(".q").value, unit_price: r.querySelector(".p").value,
+      })).filter((i) => i.unit_price || i.item_id);
       await post("/invoices", { ...d, items });
       toast("Invoice created");
       break;
@@ -359,7 +576,7 @@ document.addEventListener("submit", async (e) => {
     case "askForm": {
       state.chat.push({ role: "user", text: d.question });
       await render();
-      $("#chat").insertAdjacentHTML("beforeend", `<div class="bubble bot typing" id="typing"><span></span><span></span><span></span></div>`);
+      $("#chat").insertAdjacentHTML("beforeend", `<div class="bubble bot typing"><span></span><span></span><span></span></div>`);
       try {
         const r = await fetch(cap("/ask"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(d) }).then((x) => x.json());
         state.chat.push({ role: "bot", text: r.answer || r.error });
@@ -373,49 +590,67 @@ document.addEventListener("submit", async (e) => {
 
 document.addEventListener("click", async (e) => {
   const t = e.target;
-  if (t.matches("nav a")) return go(t.dataset.view);
-  if (t.id === "addItem") return $("#items").insertAdjacentHTML("beforeend", itemRow());
+  const navLink = t.closest("nav a");          // also works when the badge inside is clicked
+  if (navLink) return go(navLink.dataset.view);
+  if (t.id === "addItem") { $("#items").insertAdjacentHTML("beforeend", itemRow()); return; }
+  if (t.id === "addJLine") { $("#jLines").insertAdjacentHTML("beforeend", journalLine()); return; }
   if (t.id === "themeToggle") return toggleTheme();
+  if (t.id === "clearSearch") { state.txFilter = {}; return render(); }
+  if (t.id === "recCancel") { state.rec = null; return render(); }
+  if (t.dataset.register) { state.registerAccount = t.dataset.register; return go("register"); }
+  if (t.dataset.pay) return openPayDialog(t.dataset);
   if (t.id === "newCompany") {
     const name = prompt("Company name?");
     if (name) { const r = await api("/api/companies", { method: "POST", body: { name } }); await loadCompanies(r.id); }
     return;
   }
-  if (t.dataset.del && confirm("Delete this transaction?")) {
+  if (t.id === "recFinish") {
+    const r = state.rec;
+    await api(cap("/reconcile"), { method: "POST", body: {
+      account_id: r.account_id, date: r.date, statement_balance: r.balance, line_ids: [...r.checked] } });
+    state.rec = null;
+    toast("Reconciled ✓");
+  } else if (t.dataset.del && confirm("Delete this transaction?")) {
     await api(cap(`/transactions/${t.dataset.del}`), { method: "DELETE" });
   } else if (t.dataset.confirm) {
     const row = t.closest("tr");
     const remember = row.querySelector(".remember").checked;
     const desc = row.children[1].textContent;
-    // "remember" makes a rule from the description's first word, editable later
+    // "remember" makes a rule from the description's first word, editable in the prompt
     const keyword = remember ? prompt("Create a rule for descriptions containing:", desc.split(/[\s*#]/)[0]) : null;
     await api(cap(`/transactions/${t.dataset.confirm}/categorize`), { method: "POST", body: { account_id: row.querySelector(".cat").value, keyword } });
-  } else if (t.dataset.payinv || t.dataset.paybill) {
-    const banks = state.accounts.filter((a) => a.type === "asset" && a.code < "1200");
-    const choice = prompt(`Paid with which account?\n${banks.map((a, i) => `${i + 1}. ${a.name}`).join("\n")}`, "1");
-    const acct = banks[Number(choice) - 1];
-    if (!acct) return;
-    const path = t.dataset.payinv ? `/invoices/${t.dataset.payinv}/pay` : `/bills/${t.dataset.paybill}/pay`;
-    await api(cap(path), { method: "POST", body: { account_id: acct.id, date: today() } });
-    toast("Payment recorded");
   } else return;
   await refreshAccounts();
   render();
 });
 
+// Fill in and open the payment pop-up for an invoice or a bill
+function openPayDialog({ pay, id, due, label }) {
+  const dlg = $("#payDialog");
+  dlg.dataset.kind = pay;
+  dlg.dataset.id = id;
+  $("#payTitle").textContent = pay === "invoice" ? `Receive payment · ${label}` : `Pay ${label}`;
+  $("#payAmount").value = (due / 100).toFixed(2);   // default: the full balance
+  $("#payDate").value = today();
+  $("#payAccount").innerHTML = bankAccounts().map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
+  dlg.showModal();
+}
+
 // ================================================================ navigation
 async function render() {
   if (!state.company) { $("#view").innerHTML = ""; return; }
   try { $("#view").innerHTML = await views[state.view](); } catch { /* toast already shown */ }
+  updateInvoiceTotals(); updateJournalDiff(); updateRecSummary();
   const pending = await fetch(cap("/transactions?unreviewed=1")).then((r) => r.json());
   $("#reviewBadge").textContent = pending.length || "";
 }
 function go(view) {
   state.view = view;
-  document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === view));
+  const navView = view === "register" ? "accounts" : view;
+  document.querySelectorAll("nav a").forEach((a) => a.classList.toggle("active", a.dataset.view === navView));
   render();
 }
-window.go = go; // used by inline onclick in the dashboard
+window.go = go; // used by inline onclick handlers
 
 async function refreshAccounts() {
   if (state.company) state.accounts = await fetch(cap("/accounts")).then((r) => r.json());
@@ -435,7 +670,9 @@ async function loadCompanies(selectId) {
   if (!data.companies.some((c) => c.id === state.company)) state.company = data.companies[0].id;
   sel.value = state.company;
   localStorage.company = state.company;
+  state.txFilter = {}; state.rec = null;
   await refreshAccounts();
+  state.items = await fetch(cap("/items")).then((r) => r.json());
   render();
 }
 $("#company").addEventListener("change", (e) => { state.chat = []; loadCompanies(e.target.value); });

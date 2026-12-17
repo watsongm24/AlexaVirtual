@@ -51,7 +51,8 @@ input, select, textarea, button { font: inherit; color: var(--text); }
 input, select, textarea { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 7px 9px; }
 textarea { width: 100%; min-height: 110px; font-family: ui-monospace, monospace; }
 .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
-.row > * { flex: 1 1 140px; }
+.row > * { flex: 1 1 140px; min-width: 0; }  /* min-width:0 lets inputs shrink below their default width */
+.row.item { flex-wrap: nowrap; }
 button { background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; cursor: pointer; font-weight: 600; }
 button:hover { filter: brightness(1.08); }
 button.ghost { background: transparent; color: var(--text); border: 1px solid var(--border); }
@@ -85,3 +86,14 @@ button.danger { background: var(--danger); }
 .typing span { display: inline-block; width: 6px; height: 6px; margin: 0 2px; background: var(--muted); border-radius: 50%; animation: blink 1.2s infinite; }
 .typing span:nth-child(2) { animation-delay: .2s; } .typing span:nth-child(3) { animation-delay: .4s; }
 @keyframes blink { 0%, 80%, 100% { opacity: .2; } 40% { opacity: 1; } }
+
+/* Payment dialog */
+dialog { border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); color: var(--text); padding: 20px 22px; width: 340px; }
+dialog::backdrop { background: rgba(0, 0, 0, .35); }
+dialog label { display: flex; flex-direction: column; gap: 3px; margin-bottom: 8px; }
+/* Small extras */
+.link { color: var(--accent); cursor: pointer; text-decoration: underline; text-decoration-style: dotted; }
+.diff-ok { color: var(--income); font-weight: 700; } .diff-bad { color: var(--danger); font-weight: 700; }
+.totals-box { text-align: right; margin: 6px 0 10px; } .totals-box div { font-variant-numeric: tabular-nums; }
+a { color: var(--accent); }
+@media print { .sidebar, form, button { display: none !important; } main { padding: 0; } .card { border: 0; } }

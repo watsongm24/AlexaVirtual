@@ -181,6 +181,28 @@ CREATE TABLE IF NOT EXISTS bills (
     total       INTEGER NOT NULL
 );
 
+-- Products & services you sell. Picking one on an invoice fills in the
+-- description and price, and decides which income account gets credited.
+CREATE TABLE IF NOT EXISTS items (
+    id                INTEGER PRIMARY KEY,
+    company_id        INTEGER NOT NULL REFERENCES companies(id),
+    name              TEXT NOT NULL,
+    description       TEXT NOT NULL DEFAULT '',
+    price             INTEGER NOT NULL,          -- cents
+    income_account_id INTEGER NOT NULL REFERENCES accounts(id)
+);
+
+-- One row per finished bank reconciliation. Lines that were "cleared" in it
+-- point back here through lines.reconciliation_id.
+CREATE TABLE IF NOT EXISTS reconciliations (
+    id                INTEGER PRIMARY KEY,
+    company_id        INTEGER NOT NULL REFERENCES companies(id),
+    account_id        INTEGER NOT NULL REFERENCES accounts(id),
+    statement_date    TEXT NOT NULL,
+    statement_balance INTEGER NOT NULL,           -- cents, natural sign
+    created_at        TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 -- "If a bank description contains X, file it under account Y."
 CREATE TABLE IF NOT EXISTS rules (
     id          INTEGER PRIMARY KEY,
@@ -189,6 +211,20 @@ CREATE TABLE IF NOT EXISTS rules (
     account_id  INTEGER NOT NULL REFERENCES accounts(id)
 );
 """
+
+
+# (table, column, SQL type/default, SQL to back-fill existing rows or None)
+MIGRATIONS = [
+    ("invoices", "subtotal", "INTEGER NOT NULL DEFAULT 0", "UPDATE invoices SET subtotal = total"),
+    ("invoices", "tax_rate", "TEXT NOT NULL DEFAULT '0'", None),
+    ("invoices", "tax", "INTEGER NOT NULL DEFAULT 0", None),
+    ("invoices", "paid", "INTEGER NOT NULL DEFAULT 0",
+     "UPDATE invoices SET paid = total WHERE status = 'paid'"),
+    ("invoice_items", "item_id", "INTEGER REFERENCES items(id)", None),
+    ("bills", "paid", "INTEGER NOT NULL DEFAULT 0",
+     "UPDATE bills SET paid = total WHERE status = 'paid'"),
+    ("lines", "reconciliation_id", "INTEGER REFERENCES reconciliations(id)", None),
+]
 
 
 class LedgerError(ValueError):
@@ -209,6 +245,17 @@ class Ledger:
         self.db.row_factory = sqlite3.Row      # rows behave like dicts
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self):
+        """Add any missing columns so databases made by older versions keep working."""
+        with self.db:
+            for table, column, decl, backfill in MIGRATIONS:
+                existing = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
+                if column not in existing:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+                    if backfill:
+                        self.db.execute(backfill)
 
     # ------------------------------------------------------------------ helpers
     def _rows(self, sql, params=()):
@@ -322,16 +369,37 @@ class Ledger:
             **kw,
         )
 
-    def list_transactions(self, company_id, *, unreviewed_only=False, limit=500):
+    def list_transactions(self, company_id, *, unreviewed_only=False, limit=500,
+                          q=None, start=None, end=None, account_id=None):
+        """Newest first. Optional filters:
+           q          - text that must appear in the description (case-insensitive)
+           start/end  - date range (inclusive)
+           account_id - only transactions that touch this account
+        Filters are added as SQL parameters (the ?s), never pasted into the SQL
+        string, which is what keeps this safe from SQL injection."""
         sql = "SELECT * FROM transactions WHERE company_id=?"
+        params = [company_id]
         if unreviewed_only:
             sql += " AND reviewed=0"
+        if q:
+            sql += " AND description LIKE ?"
+            params.append(f"%{q}%")
+        if start:
+            sql += " AND date >= ?"
+            params.append(start)
+        if end:
+            sql += " AND date <= ?"
+            params.append(end)
+        if account_id:
+            sql += " AND id IN (SELECT transaction_id FROM lines WHERE account_id=?)"
+            params.append(account_id)
         sql += " ORDER BY date DESC, id DESC LIMIT ?"
-        txns = self._rows(sql, (company_id, limit))
+        params.append(limit)
+        txns = self._rows(sql, params)
         # Attach the lines to each transaction (with account names for display)
         for t in txns:
             t["lines"] = self._rows(
-                """SELECT l.id, l.account_id, l.amount, a.code, a.name, a.type
+                """SELECT l.id, l.account_id, l.amount, l.reconciliation_id, a.code, a.name, a.type
                      FROM lines l JOIN accounts a ON a.id = l.account_id
                     WHERE l.transaction_id = ? ORDER BY l.amount DESC""",
                 (t["id"],),
@@ -355,6 +423,8 @@ class Ledger:
             self.db.execute("UPDATE transactions SET reviewed=1 WHERE id=?", (txn_id,))
 
     def delete_transaction(self, company_id, txn_id):
+        if self._one("SELECT id FROM lines WHERE transaction_id=? AND reconciliation_id IS NOT NULL", (txn_id,)):
+            raise LedgerError("This transaction was reconciled and can't be deleted")
         with self.db:
             cur = self.db.execute(
                 """DELETE FROM transactions WHERE id=? AND company_id=? AND invoice_id IS NULL
@@ -498,64 +568,127 @@ class Ledger:
     def list_customers(self, company_id):
         """Customers with how much they currently owe you."""
         return self._rows(
-            """SELECT c.*, COALESCE(SUM(CASE WHEN i.status='open' THEN i.total END), 0) AS balance
+            """SELECT c.*, COALESCE(SUM(CASE WHEN i.status!='paid' THEN i.total - i.paid END), 0) AS balance
                  FROM customers c LEFT JOIN invoices i ON i.customer_id=c.id
                 WHERE c.company_id=? GROUP BY c.id ORDER BY c.name""", (company_id,))
 
     # ----------------------------------------------------------------- invoices
+    # -------------------------------------------------------- products & services
+    def create_item(self, company_id, name, price_cents, income_account_id, description=""):
+        if not name.strip():
+            raise LedgerError("Item name is required")
+        if price_cents < 0:
+            raise LedgerError("Price can't be negative")
+        self._check_account(company_id, income_account_id)
+        with self.db:
+            return self.db.execute(
+                """INSERT INTO items (company_id, name, description, price, income_account_id)
+                   VALUES (?,?,?,?,?)""",
+                (company_id, name.strip(), description.strip(), price_cents, income_account_id)).lastrowid
+
+    def list_items(self, company_id):
+        return self._rows(
+            """SELECT i.*, a.name AS account_name FROM items i
+                 JOIN accounts a ON a.id=i.income_account_id
+                WHERE i.company_id=? ORDER BY i.name""", (company_id,))
+
+    # ----------------------------------------------------------------- invoices
     def create_invoice(self, company_id, customer_id, issue_date, due_date, items,
-                       income_account_code="4100"):
+                       tax_rate="0", income_account_code="4100"):
         """Create an invoice and post it to the books.
 
-        Accrual entry when you SEND an invoice:
-            Debit  Accounts Receivable   (customer owes you)
-            Credit Service Income        (you earned it)
-        items: list of dicts {description, quantity, unit_price}
+        items: list of dicts {item_id?, description?, quantity, unit_price?}
+               If item_id is given, missing description/price come from the item.
+        tax_rate: sales tax percent, e.g. "8.25"
+
+        Accrual entry when you SEND an invoice (example: $100 + $8 tax):
+            Debit  Accounts Receivable   108   (customer owes you everything)
+            Credit Service Income        100   (what you earned)
+            Credit Sales Tax Payable       8   (you collect this for the government)
         """
         if not self._one("SELECT id FROM customers WHERE id=? AND company_id=?", (customer_id, company_id)):
             raise LedgerError("Customer not found")
         if not items:
             raise LedgerError("An invoice needs at least one line item")
-        clean = []
+        rate = Decimal(str(tax_rate or "0"))
+        if rate < 0 or rate > 100:
+            raise LedgerError("Tax rate must be between 0 and 100")
+        default_income = self.account_by_code(company_id, income_account_code)["id"]
+
+        clean = []      # rows for invoice_items
+        credits = {}    # income account id -> cents (one credit line per account)
         for it in items:
+            item = None
+            if it.get("item_id"):
+                item = self._one("SELECT * FROM items WHERE id=? AND company_id=?",
+                                 (int(it["item_id"]), company_id))
+                if not item:
+                    raise LedgerError("Product/service not found")
             qty = Decimal(str(it.get("quantity") or 1))
-            price = to_cents(it["unit_price"])
+            if qty <= 0:
+                raise LedgerError("Quantity must be positive")
+            if it.get("unit_price") not in (None, ""):
+                price = to_cents(it["unit_price"])
+            elif item:
+                price = item["price"]
+            else:
+                raise LedgerError("Each line needs a price")
             amount = int((qty * price).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-            clean.append((it["description"].strip() or "Item", str(qty), price, amount))
-        total = sum(c[3] for c in clean)
-        if total <= 0:
+            desc = (it.get("description") or "").strip() or (item and (item["description"] or item["name"])) or "Item"
+            clean.append((desc, str(qty), price, amount, item and item["id"]))
+            account = item["income_account_id"] if item else default_income
+            credits[account] = credits.get(account, 0) + amount
+
+        subtotal = sum(c[3] for c in clean)
+        if subtotal <= 0:
             raise LedgerError("Invoice total must be positive")
+        tax = int((subtotal * rate / 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        total = subtotal + tax
 
         count = self._one("SELECT COUNT(*) AS n FROM invoices WHERE company_id=?", (company_id,))["n"]
         number = f"INV-{1001 + count}"
         ar = self.account_by_code(company_id, "1200")["id"]
-        income = self.account_by_code(company_id, income_account_code)["id"]
 
         with self.db:
             inv_id = self.db.execute(
-                """INSERT INTO invoices (company_id, customer_id, number, issue_date, due_date, total)
-                   VALUES (?,?,?,?,?,?)""",
-                (company_id, customer_id, number, issue_date, due_date, total)).lastrowid
+                """INSERT INTO invoices (company_id, customer_id, number, issue_date, due_date,
+                                         subtotal, tax_rate, tax, total)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (company_id, customer_id, number, issue_date, due_date,
+                 subtotal, str(rate), tax, total)).lastrowid
             self.db.executemany(
-                """INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, amount)
-                   VALUES (?,?,?,?,?)""", [(inv_id, *c) for c in clean])
-        self.post(company_id, issue_date, f"Invoice {number}", [(ar, total), (income, -total)],
+                """INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, amount, item_id)
+                   VALUES (?,?,?,?,?,?)""", [(inv_id, *c) for c in clean])
+
+        lines = [(ar, total)] + [(acct, -amt) for acct, amt in credits.items() if amt]
+        if tax:
+            lines.append((self.account_by_code(company_id, "2200")["id"], -tax))
+        self.post(company_id, issue_date, f"Invoice {number}", lines,
                   source="invoice", invoice_id=inv_id)
         return inv_id
 
-    def pay_invoice(self, company_id, invoice_id, pay_date, deposit_account_id):
-        """Record payment: Debit Checking, Credit Accounts Receivable."""
+    def pay_invoice(self, company_id, invoice_id, pay_date, deposit_account_id, amount=None):
+        """Record a full or PARTIAL payment: Debit Checking, Credit Accounts Receivable.
+
+        amount: cents; defaults to the whole remaining balance.
+        """
         inv = self._one("SELECT * FROM invoices WHERE id=? AND company_id=?", (invoice_id, company_id))
         if not inv:
             raise LedgerError("Invoice not found")
-        if inv["status"] == "paid":
+        due = inv["total"] - inv["paid"]
+        if due <= 0:
             raise LedgerError("Invoice is already paid")
+        amount = due if amount is None else amount
+        if amount <= 0 or amount > due:
+            raise LedgerError(f"Payment must be between 0.01 and {fmt(due)}")
         ar = self.account_by_code(company_id, "1200")["id"]
         self.post(company_id, pay_date, f"Payment for {inv['number']}",
-                  [(deposit_account_id, inv["total"]), (ar, -inv["total"])],
+                  [(deposit_account_id, amount), (ar, -amount)],
                   source="payment", invoice_id=invoice_id)
+        paid = inv["paid"] + amount
         with self.db:
-            self.db.execute("UPDATE invoices SET status='paid' WHERE id=?", (invoice_id,))
+            self.db.execute("UPDATE invoices SET paid=?, status=? WHERE id=?",
+                            (paid, "paid" if paid == inv["total"] else "partial", invoice_id))
 
     def list_invoices(self, company_id):
         invs = self._rows(
@@ -564,9 +697,19 @@ class Ledger:
                 WHERE i.company_id=? ORDER BY i.issue_date DESC, i.id DESC""", (company_id,))
         today = date.today().isoformat()
         for inv in invs:
-            inv["overdue"] = inv["status"] == "open" and inv["due_date"] < today
+            inv["balance_due"] = inv["total"] - inv["paid"]
+            inv["overdue"] = inv["balance_due"] > 0 and inv["due_date"] < today
             inv["items"] = self._rows("SELECT * FROM invoice_items WHERE invoice_id=?", (inv["id"],))
         return invs
+
+    def get_invoice(self, company_id, invoice_id):
+        """One invoice with its customer and company details (for printing)."""
+        inv = next((i for i in self.list_invoices(company_id) if i["id"] == invoice_id), None)
+        if not inv:
+            raise LedgerError("Invoice not found")
+        inv["customer"] = self._one("SELECT * FROM customers WHERE id=?", (inv["customer_id"],))
+        inv["company"] = self._one("SELECT * FROM companies WHERE id=?", (company_id,))
+        return inv
 
     # ----------------------------------------------------------- vendors & bills
     def create_vendor(self, company_id, name, email=""):
@@ -580,7 +723,7 @@ class Ledger:
     def list_vendors(self, company_id):
         """Vendors with how much you currently owe them."""
         return self._rows(
-            """SELECT v.*, COALESCE(SUM(CASE WHEN b.status='open' THEN b.total END), 0) AS balance
+            """SELECT v.*, COALESCE(SUM(CASE WHEN b.status!='paid' THEN b.total - b.paid END), 0) AS balance
                  FROM vendors v LEFT JOIN bills b ON b.vendor_id=v.id
                 WHERE v.company_id=? GROUP BY v.id ORDER BY v.name""", (company_id,))
 
@@ -607,18 +750,24 @@ class Ledger:
                   [(expense_account_id, amount_cents), (ap, -amount_cents)], source="bill")
         return bill_id
 
-    def pay_bill(self, company_id, bill_id, pay_date, from_account_id):
-        """Pay a bill: Debit Accounts Payable, Credit Checking (or card)."""
+    def pay_bill(self, company_id, bill_id, pay_date, from_account_id, amount=None):
+        """Pay all or PART of a bill: Debit Accounts Payable, Credit Checking (or card)."""
         bill = self._one("SELECT * FROM bills WHERE id=? AND company_id=?", (bill_id, company_id))
         if not bill:
             raise LedgerError("Bill not found")
-        if bill["status"] == "paid":
+        due = bill["total"] - bill["paid"]
+        if due <= 0:
             raise LedgerError("Bill is already paid")
+        amount = due if amount is None else amount
+        if amount <= 0 or amount > due:
+            raise LedgerError(f"Payment must be between 0.01 and {fmt(due)}")
         ap = self.account_by_code(company_id, "2100")["id"]
         self.post(company_id, pay_date, f"Payment for bill {bill['reference']}",
-                  [(ap, bill["total"]), (from_account_id, -bill["total"])], source="bill-payment")
+                  [(ap, amount), (from_account_id, -amount)], source="bill-payment")
+        paid = bill["paid"] + amount
         with self.db:
-            self.db.execute("UPDATE bills SET status='paid' WHERE id=?", (bill_id,))
+            self.db.execute("UPDATE bills SET paid=?, status=? WHERE id=?",
+                            (paid, "paid" if paid == bill["total"] else "partial", bill_id))
 
     def list_bills(self, company_id):
         bills = self._rows(
@@ -627,8 +776,61 @@ class Ledger:
                 WHERE b.company_id=? ORDER BY b.bill_date DESC, b.id DESC""", (company_id,))
         today = date.today().isoformat()
         for b in bills:
-            b["overdue"] = b["status"] == "open" and b["due_date"] < today
+            b["balance_due"] = b["total"] - b["paid"]
+            b["overdue"] = b["balance_due"] > 0 and b["due_date"] < today
         return bills
+
+    # ----------------------------------------------------------- reconciliation
+    def _natural(self, account_type, raw):
+        return -raw if account_type in CREDIT_NORMAL else raw
+
+    def reconcile_start(self, company_id, account_id, statement_date):
+        """Everything needed to reconcile one bank/card account.
+
+        Reconciling = proving your books match the bank statement. You tick the
+        transactions that appear on the statement; when
+            (balance at last reconciliation) + (ticked items) == statement balance
+        the books and the bank agree.
+        """
+        acct = self._one("SELECT * FROM accounts WHERE id=? AND company_id=?", (account_id, company_id))
+        if not acct or acct["type"] not in ("asset", "liability"):
+            raise LedgerError("Pick a bank or credit card account")
+        begin = self._one(
+            "SELECT COALESCE(SUM(amount),0) AS s FROM lines WHERE account_id=? AND reconciliation_id IS NOT NULL",
+            (account_id,))["s"]
+        lines = self._rows(
+            """SELECT l.id, l.amount, t.date, t.description FROM lines l
+                 JOIN transactions t ON t.id=l.transaction_id
+                WHERE l.account_id=? AND l.reconciliation_id IS NULL AND t.date <= ?
+                ORDER BY t.date, l.id""", (account_id, statement_date))
+        for l in lines:
+            l["amount"] = self._natural(acct["type"], l["amount"])
+        return {"account": acct, "beginning_balance": self._natural(acct["type"], begin), "lines": lines}
+
+    def reconcile_finish(self, company_id, account_id, statement_date, statement_balance, line_ids):
+        """Mark the ticked lines as cleared, but only if everything adds up exactly."""
+        info = self.reconcile_start(company_id, account_id, statement_date)
+        available = {l["id"]: l["amount"] for l in info["lines"]}
+        line_ids = [int(i) for i in line_ids]
+        if any(i not in available for i in line_ids):
+            raise LedgerError("Some selected lines aren't available to reconcile")
+        cleared = info["beginning_balance"] + sum(available[i] for i in line_ids)
+        if cleared != statement_balance:
+            raise LedgerError(f"Off by {fmt(statement_balance - cleared)}: keep checking items")
+        with self.db:
+            rid = self.db.execute(
+                """INSERT INTO reconciliations (company_id, account_id, statement_date, statement_balance)
+                   VALUES (?,?,?,?)""", (company_id, account_id, statement_date, statement_balance)).lastrowid
+            self.db.executemany("UPDATE lines SET reconciliation_id=? WHERE id=?",
+                                [(rid, i) for i in line_ids])
+        return rid
+
+    def list_reconciliations(self, company_id):
+        return self._rows(
+            """SELECT r.*, a.name AS account_name,
+                      (SELECT COUNT(*) FROM lines l WHERE l.reconciliation_id=r.id) AS items
+                 FROM reconciliations r JOIN accounts a ON a.id=r.account_id
+                WHERE r.company_id=? ORDER BY r.statement_date DESC, r.id DESC""", (company_id,))
 
     # ------------------------------------------------------------------ reports
     def _balances(self, company_id, start=None, end=None):
@@ -684,6 +886,54 @@ class Ledger:
         return {"as_of": as_of, "rows": rows, "total_debits": debits,
                 "total_credits": credits, "balanced": debits == credits}
 
+    def aging(self, company_id, kind, as_of=None):
+        """How long unpaid invoices (kind='receivable') or bills (kind='payable')
+        have been overdue, grouped per customer/vendor into the usual buckets."""
+        as_of = date.fromisoformat(as_of or date.today().isoformat())
+        if kind == "receivable":
+            docs, who = self.list_invoices(company_id), "customer_name"
+        elif kind == "payable":
+            docs, who = self.list_bills(company_id), "vendor_name"
+        else:
+            raise LedgerError("kind must be 'receivable' or 'payable'")
+        buckets = ["current", "1-30", "31-60", "61-90", "90+"]
+        people = {}
+        for d in docs:
+            if d["balance_due"] <= 0:
+                continue
+            late = (as_of - date.fromisoformat(d["due_date"])).days
+            b = ("current" if late <= 0 else "1-30" if late <= 30 else
+                 "31-60" if late <= 60 else "61-90" if late <= 90 else "90+")
+            row = people.setdefault(d[who], {"name": d[who], **{k: 0 for k in buckets}, "total": 0})
+            row[b] += d["balance_due"]
+            row["total"] += d["balance_due"]
+        rows = sorted(people.values(), key=lambda r: -r["total"])
+        totals = {k: sum(r[k] for r in rows) for k in buckets + ["total"]}
+        return {"kind": kind, "as_of": as_of.isoformat(), "buckets": buckets, "rows": rows, "totals": totals}
+
+    def account_register(self, company_id, account_id, start=None, end=None):
+        """Every line in one account, oldest first, with a running balance
+        (like the register in a checkbook)."""
+        acct = self._one("SELECT * FROM accounts WHERE id=? AND company_id=?", (account_id, company_id))
+        if not acct:
+            raise LedgerError("Account not found")
+        start, end = start or "0000-01-01", end or "9999-12-31"
+        opening = self._one(
+            """SELECT COALESCE(SUM(l.amount),0) AS s FROM lines l JOIN transactions t ON t.id=l.transaction_id
+                WHERE l.account_id=? AND t.date < ?""", (account_id, start))["s"]
+        rows = self._rows(
+            """SELECT t.id AS transaction_id, t.date, t.description, l.amount, l.reconciliation_id
+                 FROM lines l JOIN transactions t ON t.id=l.transaction_id
+                WHERE l.account_id=? AND t.date BETWEEN ? AND ?
+                ORDER BY t.date, t.id""", (account_id, start, end))
+        running = self._natural(acct["type"], opening)
+        for r in rows:
+            r["amount"] = self._natural(acct["type"], r["amount"])
+            running += r["amount"]
+            r["balance"] = running
+        return {"account": acct, "opening_balance": self._natural(acct["type"], opening),
+                "rows": rows, "closing_balance": running}
+
     def dashboard(self, company_id):
         """Numbers for the home screen."""
         today = date.today()
@@ -707,9 +957,9 @@ class Ledger:
                            "expenses": p["total_expenses"]})
         return {
             "cash": cash,
-            "receivable": sum(i["total"] for i in invoices if i["status"] == "open"),
-            "overdue": sum(i["total"] for i in invoices if i["overdue"]),
-            "payable": sum(b["total"] for b in self.list_bills(company_id) if b["status"] == "open"),
+            "receivable": sum(i["balance_due"] for i in invoices),
+            "overdue": sum(i["balance_due"] for i in invoices if i["overdue"]),
+            "payable": sum(b["balance_due"] for b in self.list_bills(company_id)),
             "ytd_income": pnl["total_income"],
             "ytd_expenses": pnl["total_expenses"],
             "ytd_net": pnl["net_income"],
