@@ -257,6 +257,31 @@ CREATE TABLE IF NOT EXISTS audit_log (
     detail      TEXT NOT NULL
 );
 
+-- Receipts and other files attached to a transaction. The file itself lives
+-- on disk (see app.py); this table only remembers what and where.
+CREATE TABLE IF NOT EXISTS attachments (
+    id             INTEGER PRIMARY KEY,
+    company_id     INTEGER NOT NULL REFERENCES companies(id),
+    transaction_id INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+    filename       TEXT NOT NULL,      -- the name the user uploaded
+    stored_name    TEXT NOT NULL,      -- random name on disk (never user-controlled)
+    content_type   TEXT NOT NULL,
+    size           INTEGER NOT NULL,
+    uploaded_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Credit notes reduce what a customer owes on an invoice (a discount, a
+-- return, a goodwill credit).
+CREATE TABLE IF NOT EXISTS credit_notes (
+    id          INTEGER PRIMARY KEY,
+    company_id  INTEGER NOT NULL REFERENCES companies(id),
+    invoice_id  INTEGER NOT NULL REFERENCES invoices(id),
+    number      TEXT NOT NULL,
+    date        TEXT NOT NULL,
+    amount      INTEGER NOT NULL,
+    reason      TEXT NOT NULL DEFAULT ''
+);
+
 -- "If a bank description contains X, file it under account Y."
 CREATE TABLE IF NOT EXISTS rules (
     id          INTEGER PRIMARY KEY,
@@ -280,6 +305,9 @@ MIGRATIONS = [
     ("lines", "reconciliation_id", "INTEGER REFERENCES reconciliations(id)", None),
     # Books are "closed" through this date: nothing on or before it can change.
     ("companies", "lock_date", "TEXT", None),
+    ("invoices", "credited", "INTEGER NOT NULL DEFAULT 0", None),
+    ("transactions", "bill_id", "INTEGER REFERENCES bills(id)", None),
+    ("vendors", "is_1099", "INTEGER NOT NULL DEFAULT 0", None),
 ]
 
 FREQUENCY_MONTHS = {"monthly": 1, "quarterly": 3, "yearly": 12}
@@ -439,7 +467,7 @@ class Ledger:
 
     # ------------------------------------------------------------- transactions
     def post(self, company_id, txn_date, description, lines, *, reviewed=True,
-             source="manual", invoice_id=None) -> int:
+             source="manual", invoice_id=None, bill_id=None) -> int:
         """Record a journal entry.
 
         lines: list of (account_id, amount_cents) with debit positive,
@@ -452,10 +480,10 @@ class Ledger:
 
         with self.db:
             tid = self.db.execute(
-                """INSERT INTO transactions (company_id, date, description, reviewed, source, invoice_id)
-                   VALUES (?,?,?,?,?,?)""",
+                """INSERT INTO transactions (company_id, date, description, reviewed, source, invoice_id, bill_id)
+                   VALUES (?,?,?,?,?,?,?)""",
                 (company_id, txn_date, description.strip() or "(no description)",
-                 int(reviewed), source, invoice_id),
+                 int(reviewed), source, invoice_id, bill_id),
             ).lastrowid
             self.db.executemany(
                 "INSERT INTO lines (transaction_id, account_id, amount) VALUES (?,?,?)",
@@ -536,7 +564,38 @@ class Ledger:
                     WHERE l.transaction_id = ? ORDER BY l.amount DESC""",
                 (t["id"],),
             )
+            t["attachments"] = self._one("SELECT COUNT(*) AS n FROM attachments WHERE transaction_id=?",
+                                         (t["id"],))["n"]
         return txns
+
+    # -------------------------------------------------------------- attachments
+    def add_attachment(self, company_id, txn_id, filename, stored_name, content_type, size):
+        if not self._one("SELECT id FROM transactions WHERE id=? AND company_id=?", (txn_id, company_id)):
+            raise LedgerError("Transaction not found")
+        with self.db:
+            aid = self.db.execute(
+                """INSERT INTO attachments (company_id, transaction_id, filename, stored_name, content_type, size)
+                   VALUES (?,?,?,?,?,?)""",
+                (company_id, txn_id, filename, stored_name, content_type, size)).lastrowid
+            self._log(company_id, "attach", f"{filename} to transaction #{txn_id}")
+        return aid
+
+    def list_attachments(self, company_id, txn_id):
+        return self._rows("SELECT * FROM attachments WHERE company_id=? AND transaction_id=? ORDER BY id",
+                          (company_id, txn_id))
+
+    def get_attachment(self, company_id, attachment_id):
+        a = self._one("SELECT * FROM attachments WHERE id=? AND company_id=?", (attachment_id, company_id))
+        if not a:
+            raise LedgerError("Attachment not found")
+        return a
+
+    def delete_attachment(self, company_id, attachment_id):
+        a = self.get_attachment(company_id, attachment_id)
+        with self.db:
+            self.db.execute("DELETE FROM attachments WHERE id=?", (attachment_id,))
+            self._log(company_id, "detach", f"{a['filename']} from transaction #{a['transaction_id']}")
+        return a["stored_name"]
 
     def recategorize(self, company_id, txn_id, new_account_id):
         """Move the non-bank side of a 2-line transaction to another account
@@ -561,6 +620,7 @@ class Ledger:
         txn = self._one("SELECT * FROM transactions WHERE id=? AND company_id=?", (txn_id, company_id))
         if txn:
             self._check_open(company_id, txn["date"])
+        files = [a["stored_name"] for a in self.list_attachments(company_id, txn_id)]
         with self.db:
             cur = self.db.execute(
                 """DELETE FROM transactions WHERE id=? AND company_id=? AND invoice_id IS NULL
@@ -570,6 +630,7 @@ class Ledger:
             raise LedgerError("Transaction not found (invoice/bill entries can't be deleted directly)")
         with self.db:
             self._log(company_id, "delete", f"#{txn_id} {txn['date']} {txn['description']}")
+        return files   # the caller removes these files from disk
 
     # -------------------------------------------------------------------- rules
     def add_rule(self, company_id, keyword, account_id):
@@ -706,7 +767,7 @@ class Ledger:
     def list_customers(self, company_id):
         """Customers with how much they currently owe you."""
         return self._rows(
-            """SELECT c.*, COALESCE(SUM(CASE WHEN i.status!='paid' THEN i.total - i.paid END), 0) AS balance
+            """SELECT c.*, COALESCE(SUM(i.total - i.paid - i.credited), 0) AS balance
                  FROM customers c LEFT JOIN invoices i ON i.customer_id=c.id
                 WHERE c.company_id=? GROUP BY c.id ORDER BY c.name""", (company_id,))
 
@@ -877,7 +938,7 @@ class Ledger:
         inv = self._one("SELECT * FROM invoices WHERE id=? AND company_id=?", (invoice_id, company_id))
         if not inv:
             raise LedgerError("Invoice not found")
-        due = inv["total"] - inv["paid"]
+        due = inv["total"] - inv["paid"] - inv["credited"]
         if due <= 0:
             raise LedgerError("Invoice is already paid")
         amount = due if amount is None else amount
@@ -890,7 +951,82 @@ class Ledger:
         paid = inv["paid"] + amount
         with self.db:
             self.db.execute("UPDATE invoices SET paid=?, status=? WHERE id=?",
-                            (paid, "paid" if paid == inv["total"] else "partial", invoice_id))
+                            (paid, "paid" if amount == due else "partial", invoice_id))
+
+    # ------------------------------------------------------------- credit notes
+    def _ensure_account(self, company_id, code, name, type_):
+        """Get an account by code, creating it if this company doesn't have it yet
+        (companies made by older versions won't)."""
+        acct = self._one("SELECT * FROM accounts WHERE company_id=? AND code=?", (company_id, code))
+        if acct:
+            return acct["id"]
+        return self.create_account(company_id, code, name, type_)
+
+    def create_credit_note(self, company_id, invoice_id, credit_date, amount, reason=""):
+        """Reduce what a customer owes on an invoice.
+
+            Debit  Discounts & Returns   (an income account that holds NEGATIVE income)
+            Credit Accounts Receivable   (the customer owes less)
+
+        Using a separate "Discounts & Returns" account, instead of shrinking
+        Sales directly, keeps your reports honest: you can see both what you
+        billed and what you gave back.
+        """
+        inv = self._one("SELECT * FROM invoices WHERE id=? AND company_id=?", (invoice_id, company_id))
+        if not inv:
+            raise LedgerError("Invoice not found")
+        due = inv["total"] - inv["paid"] - inv["credited"]
+        if amount <= 0 or amount > due:
+            raise LedgerError(f"Credit must be between 0.01 and {fmt(due)} (the balance due)")
+        date.fromisoformat(credit_date)
+        returns = self._ensure_account(company_id, "4950", "Discounts & Returns", "income")
+        ar = self.account_by_code(company_id, "1200")["id"]
+        count = self._one("SELECT COUNT(*) AS n FROM credit_notes WHERE company_id=?", (company_id,))["n"]
+        number = f"CN-{1001 + count}"
+        self.post(company_id, credit_date, f"Credit note {number} on {inv['number']}",
+                  [(returns, amount), (ar, -amount)], source="credit", invoice_id=invoice_id)
+        with self.db:
+            self.db.execute(
+                "INSERT INTO credit_notes (company_id, invoice_id, number, date, amount, reason) VALUES (?,?,?,?,?,?)",
+                (company_id, invoice_id, number, credit_date, amount, reason.strip()))
+            self.db.execute("UPDATE invoices SET credited=credited+?, status=? WHERE id=?",
+                            (amount, "paid" if amount == due else ("partial" if inv["paid"] else inv["status"]),
+                             invoice_id))
+        return number
+
+    def list_credit_notes(self, company_id):
+        return self._rows(
+            """SELECT cn.*, i.number AS invoice_number, c.name AS customer_name FROM credit_notes cn
+                 JOIN invoices i ON i.id=cn.invoice_id JOIN customers c ON c.id=i.customer_id
+                WHERE cn.company_id=? ORDER BY cn.date DESC, cn.id DESC""", (company_id,))
+
+    # ------------------------------------------------------- customer statement
+    def customer_statement(self, company_id, customer_id, start, end):
+        """Everything billed to, paid by, and credited to one customer, with a
+        running balance - the page you send to remind someone what they owe."""
+        cust = self._one("SELECT * FROM customers WHERE id=? AND company_id=?", (customer_id, company_id))
+        if not cust:
+            raise LedgerError("Customer not found")
+        ar = self.account_by_code(company_id, "1200")["id"]
+        # Every A/R movement for this customer's invoices (invoice, payment, credit)
+        sql = """SELECT t.date, t.description, t.source, l.amount
+                   FROM transactions t JOIN lines l ON l.transaction_id=t.id AND l.account_id=?
+                   JOIN invoices i ON i.id=t.invoice_id
+                  WHERE i.customer_id=? AND t.company_id=?"""
+        opening = sum(r["amount"] for r in self._rows(sql + " AND t.date < ?", (ar, customer_id, company_id, start)))
+        rows = self._rows(sql + " AND t.date BETWEEN ? AND ? ORDER BY t.date, t.id",
+                          (ar, customer_id, company_id, start, end))
+        running = opening
+        for r in rows:
+            running += r["amount"]
+            r["charge"] = r["amount"] if r["amount"] > 0 else 0
+            r["payment"] = -r["amount"] if r["amount"] < 0 else 0
+            r["balance"] = running
+        open_invoices = [i for i in self.list_invoices(company_id)
+                         if i["customer_id"] == customer_id and i["balance_due"] > 0]
+        return {"customer": cust, "company": self._one("SELECT * FROM companies WHERE id=?", (company_id,)),
+                "start": start, "end": end, "opening_balance": opening, "rows": rows,
+                "closing_balance": running, "open_invoices": open_invoices}
 
     def list_invoices(self, company_id):
         invs = self._rows(
@@ -899,7 +1035,7 @@ class Ledger:
                 WHERE i.company_id=? ORDER BY i.issue_date DESC, i.id DESC""", (company_id,))
         today = date.today().isoformat()
         for inv in invs:
-            inv["balance_due"] = inv["total"] - inv["paid"]
+            inv["balance_due"] = inv["total"] - inv["paid"] - inv["credited"]
             inv["overdue"] = inv["balance_due"] > 0 and inv["due_date"] < today
             inv["items"] = self._rows("SELECT * FROM invoice_items WHERE invoice_id=?", (inv["id"],))
         return invs
@@ -914,13 +1050,39 @@ class Ledger:
         return inv
 
     # ----------------------------------------------------------- vendors & bills
-    def create_vendor(self, company_id, name, email=""):
+    def create_vendor(self, company_id, name, email="", is_1099=False):
+        """is_1099: a US independent contractor you may need to file a 1099-NEC for."""
         if not name.strip():
             raise LedgerError("Vendor name is required")
         with self.db:
             return self.db.execute(
-                "INSERT INTO vendors (company_id, name, email) VALUES (?,?,?)",
-                (company_id, name.strip(), email.strip())).lastrowid
+                "INSERT INTO vendors (company_id, name, email, is_1099) VALUES (?,?,?,?)",
+                (company_id, name.strip(), email.strip(), int(bool(is_1099)))).lastrowid
+
+    def set_vendor_1099(self, company_id, vendor_id, is_1099):
+        with self.db:
+            self.db.execute("UPDATE vendors SET is_1099=? WHERE id=? AND company_id=?",
+                            (int(bool(is_1099)), vendor_id, company_id))
+
+    def contractor_1099_report(self, company_id, year, threshold=60_000):
+        """Payments to 1099 vendors in a calendar year (cash basis, from bill
+        payments). Vendors paid at least the threshold ($600 by default) are
+        flagged. This is a helper for your accountant, not tax advice: rules
+        such as card payments being excluded are noted in the UI."""
+        rows = self._rows(
+            """SELECT v.id, v.name, v.email, COALESCE(SUM(l.amount), 0) AS paid
+                 FROM vendors v
+                 LEFT JOIN bills b ON b.vendor_id = v.id
+                 LEFT JOIN transactions t ON t.bill_id = b.id AND t.source = 'bill-payment'
+                                         AND t.date BETWEEN ? AND ?
+                 LEFT JOIN lines l ON l.transaction_id = t.id AND l.amount > 0
+                WHERE v.company_id=? AND v.is_1099=1
+                GROUP BY v.id ORDER BY paid DESC""",
+            (f"{year}-01-01", f"{year}-12-31", company_id))
+        for r in rows:
+            r["needs_1099"] = r["paid"] >= threshold
+        return {"year": year, "threshold": threshold, "rows": rows,
+                "total": sum(r["paid"] for r in rows)}
 
     def list_vendors(self, company_id):
         """Vendors with how much you currently owe them."""
@@ -951,7 +1113,7 @@ class Ledger:
                 (company_id, vendor_id, reference.strip() or "-", bill_date, due_date,
                  expense_account_id, amount_cents)).lastrowid
         self.post(company_id, bill_date, f"Bill {reference}",
-                  [(expense_account_id, amount_cents), (ap, -amount_cents)], source="bill")
+                  [(expense_account_id, amount_cents), (ap, -amount_cents)], source="bill", bill_id=bill_id)
         return bill_id
 
     def pay_bill(self, company_id, bill_id, pay_date, from_account_id, amount=None):
@@ -967,7 +1129,7 @@ class Ledger:
             raise LedgerError(f"Payment must be between 0.01 and {fmt(due)}")
         ap = self.account_by_code(company_id, "2100")["id"]
         self.post(company_id, pay_date, f"Payment for bill {bill['reference']}",
-                  [(ap, amount), (from_account_id, -amount)], source="bill-payment")
+                  [(ap, amount), (from_account_id, -amount)], source="bill-payment", bill_id=bill_id)
         paid = bill["paid"] + amount
         with self.db:
             self.db.execute("UPDATE bills SET paid=?, status=? WHERE id=?",
@@ -1159,6 +1321,31 @@ class Ledger:
                          "difference": diff, "on_track": good,
                          "percent": round(r["balance"] * 100 / budget) if budget else None})
         return {"start": start, "end": end, "months": months, "rows": rows}
+
+    # ---------------------------------------------------------------- sales tax
+    def sales_tax_summary(self, company_id, start, end):
+        """Tax you collected on invoices vs. tax you paid to the government."""
+        tax_acct = self.account_by_code(company_id, "2200")["id"]
+        def total(where):
+            return self._one(
+                f"""SELECT COALESCE(SUM(l.amount),0) AS s FROM lines l JOIN transactions t ON t.id=l.transaction_id
+                     WHERE l.account_id=? AND {where}""", (tax_acct, start, end))["s"]
+        collected = -total("l.amount < 0 AND t.date BETWEEN ? AND ?")
+        paid = total("l.amount > 0 AND t.date BETWEEN ? AND ?")
+        owed_now = -self._one("SELECT COALESCE(SUM(amount),0) AS s FROM lines WHERE account_id=?", (tax_acct,))["s"]
+        return {"start": start, "end": end, "collected": collected, "paid": paid,
+                "net_for_period": collected - paid, "balance_owed": owed_now}
+
+    def pay_sales_tax(self, company_id, pay_date, amount, from_account_id):
+        """Send collected tax to the government: Debit Sales Tax Payable, Credit bank."""
+        if amount <= 0:
+            raise LedgerError("Amount must be positive")
+        owed = self.sales_tax_summary(company_id, pay_date, pay_date)["balance_owed"]
+        if amount > owed:
+            raise LedgerError(f"You only owe {fmt(owed)} in sales tax")
+        tax_acct = self.account_by_code(company_id, "2200")["id"]
+        return self.post(company_id, pay_date, "Sales tax payment",
+                         [(tax_acct, amount), (from_account_id, -amount)], source="manual")
 
     # ---------------------------------------------------------------- cash flow
     def cash_flow(self, company_id, start, end):

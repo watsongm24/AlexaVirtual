@@ -16,15 +16,19 @@ bills). All code here is original.
 - **Journal entries** for transfers and corrections, with a live debits = credits check
 - **Transaction search** by text, date range and account
 - **Invoices & customers**: products & services, **sales tax**, **partial payments**, a **printable invoice / PDF**, and overdue tracking
+- **Credit notes** for refunds, discounts and returns, which lower what the customer owes
+- **Customer statements**: a printable statement of account per customer (opening balance, activity, amount due)
 - **Estimates (quotes)** that turn into invoices with one click
-- **Bills & vendors**, with partial payments
+- **Bills & vendors**, with partial payments; flag contractors as **1099** vendors
+- **Receipt attachments** 📎: attach photos or PDFs to any transaction (PDF and image files only, up to 10 MB)
 - **Recurring transactions & invoices** (weekly, monthly, quarterly, yearly). Anything that came due while the app was closed is created when you next open it.
 - **Budgets**: a monthly amount per income/expense account, with progress bars
 - **Edit transactions** in a pop-up with a live balance check
 - **Bank reconciliation**: tick items off your statement until the difference is $0.00. Reconciled entries are then locked so they can't be deleted.
-- **Reports**: Profit & Loss, Balance Sheet, **Cash Flow**, **Budget vs. Actual**, receivables & payables aging, Trial Balance, and a CSV export for your accountant
+- **Reports**: Profit & Loss, Balance Sheet, **Cash Flow**, **Budget vs. Actual**, receivables & payables aging, Trial Balance, **Sales tax** (with a “record tax payment” button), **1099 contractors**, and a CSV export for your accountant
 - **Close the books** through a date so past periods can't be changed, plus an **audit log** of every change
-- **One-click backup** of the whole database
+- **One-click backup**: a zip of the database plus all attached receipts
+- **Optional password** so other people on your network can't open your books
 - **Dark/light mode**
 - **Optional AI (Claude)**: suggests categories for imported transactions (you still confirm them) and answers questions about your books in plain English
 
@@ -41,6 +45,19 @@ python app.py            # open http://127.0.0.1:5000
 
 To turn on AI, sign in with `ant auth login` (or set `ANTHROPIC_API_KEY`) and restart.
 
+## Settings (environment variables)
+| Variable | What it does |
+|---|---|
+| `BOOKNEST_DB` | Where the database file lives (default: `booknest.db` next to `app.py`) |
+| `BOOKNEST_FILES` | Folder for receipt attachments (default: `booknest-attachments` next to the database) |
+| `BOOKNEST_PASSWORD` | Turns on the login page with this password |
+| `BOOKNEST_SECRET` | Key that signs the login cookie. Set it so logins survive a restart. |
+| `PORT` | Port to listen on (default 5000) |
+
+```sh
+BOOKNEST_PASSWORD="choose-a-long-one" BOOKNEST_SECRET="$(python -c 'import secrets;print(secrets.token_hex(32))')" python app.py
+```
+
 ## Tests
 ```sh
 pip install pytest && python -m pytest tests
@@ -53,9 +70,9 @@ pip install pytest && python -m pytest tests
 | `app.py` | Flask JSON API (a thin layer over `ledger.py`) |
 | `ai.py` | Optional Claude helpers (categorize, ask) |
 | `static/` | Front end: plain HTML/CSS/JS, no build step |
-| `templates/invoice.html` | Printable invoice page |
+| `templates/` | Printable invoice and statement pages, login page |
 | `seed_demo.py` | Demo data |
-| `tests/` | pytest suite for the ledger |
+| `tests/` | pytest suite for the ledger and the web API |
 
 > BookNest is a learning project, not tax advice. Have an accountant review
 > your books before you file.

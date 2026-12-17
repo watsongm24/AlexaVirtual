@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<!-- Login page, only used when BOOKNEST_PASSWORD is set. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BookNest · Log in</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+           background: #f6f7f9; font: 15px/1.5 system-ui, sans-serif; color: #1d2330; }
+    @media (prefers-color-scheme: dark) { body { background: #12151b; color: #e7eaf0; } form { background: #1b2029 !important; border-color: #2c3340 !important; } input { background: #12151b !important; color: #e7eaf0; border-color: #2c3340 !important; } }
+    form { background: #fff; border: 1px solid #e3e6ec; border-radius: 12px; padding: 28px 30px; width: 300px; }
+    h1 { font-size: 22px; margin: 0 0 18px; }
+    input { width: 100%; box-sizing: border-box; padding: 9px 11px; border: 1px solid #e3e6ec; border-radius: 8px; font: inherit; margin-bottom: 12px; }
+    button { width: 100%; padding: 10px; border: 0; border-radius: 8px; background: #2f7d5b; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+    .error { color: #c0392b; margin-bottom: 10px; }
+  </style>
+</head>
+<body>
+  <form method="post">
+    <h1>🪺 BookNest</h1>
+    {% if error %}<div class="error">{{ error }}</div>{% endif %}
+    <input type="password" name="password" placeholder="Password" autofocus required>
+    <button>Log in</button>
+  </form>
+</body>
+</html>

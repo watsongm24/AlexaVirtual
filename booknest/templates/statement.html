@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<!-- Printable customer statement. Jinja auto-escapes every value inserted below. -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Statement · {{ st.customer.name }}</title>
+  <style>
+    body { font: 14px/1.5 system-ui, sans-serif; color: #1d2330; max-width: 760px; margin: 40px auto; padding: 0 24px; }
+    header { display: flex; justify-content: space-between; margin-bottom: 30px; }
+    h1 { margin: 0; font-size: 26px; }
+    .muted { color: #6b7385; }
+    table { width: 100%; border-collapse: collapse; margin: 18px 0; }
+    th, td { padding: 7px 6px; border-bottom: 1px solid #e3e6ec; text-align: left; }
+    th { font-size: 12px; text-transform: uppercase; color: #6b7385; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .due { font-size: 20px; font-weight: 700; text-align: right; margin-top: 8px; }
+    button { background: #2f7d5b; color: #fff; border: 0; border-radius: 8px; padding: 8px 16px; cursor: pointer; font-weight: 600; }
+    form.no-print { display: flex; gap: 8px; align-items: center; margin-bottom: 20px; }
+    @media print { .no-print { display: none; } body { margin: 0; } }
+  </style>
+</head>
+<body>
+  <form class="no-print" method="get">
+    <label class="muted">From <input type="date" name="start" value="{{ st.start }}"></label>
+    <label class="muted">To <input type="date" name="end" value="{{ st.end }}"></label>
+    <button type="submit">Update</button>
+    <button type="button" onclick="window.print()">🖨 Print / Save as PDF</button>
+  </form>
+  <header>
+    <div><h1>STATEMENT</h1><div class="muted">{{ st.start }} to {{ st.end }}</div></div>
+    <div style="text-align:right"><strong>{{ st.company.name }}</strong></div>
+  </header>
+  <div><span class="muted">To:</span> <strong>{{ st.customer.name }}</strong> {{ st.customer.email or '' }}</div>
+
+  <table>
+    <tr><th>Date</th><th>Activity</th><th class="num">Charges</th><th class="num">Payments &amp; credits</th><th class="num">Balance</th></tr>
+    <tr><td>{{ st.start }}</td><td>Opening balance</td><td></td><td></td><td class="num">${{ fmt(st.opening_balance) }}</td></tr>
+    {% for r in st.rows %}
+    <tr><td>{{ r.date }}</td><td>{{ r.description }}</td>
+      <td class="num">{% if r.charge %}${{ fmt(r.charge) }}{% endif %}</td>
+      <td class="num">{% if r.payment %}${{ fmt(r.payment) }}{% endif %}</td>
+      <td class="num">${{ fmt(r.balance) }}</td></tr>
+    {% endfor %}
+  </table>
+  <div class="due">Amount due: ${{ fmt(st.closing_balance) }}</div>
+
+  {% if st.open_invoices %}
+  <h3>Open invoices</h3>
+  <table>
+    <tr><th>Invoice</th><th>Issued</th><th>Due</th><th class="num">Balance due</th></tr>
+    {% for i in st.open_invoices %}
+    <tr><td>{{ i.number }}</td><td>{{ i.issue_date }}</td><td>{{ i.due_date }}{% if i.overdue %} <strong style="color:#c0392b">(overdue)</strong>{% endif %}</td>
+      <td class="num">${{ fmt(i.balance_due) }}</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+  <p class="muted">Questions about this statement? Just reply to the email it came with.</p>
+</body>
+</html>

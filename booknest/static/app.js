@@ -41,11 +41,15 @@ function toast(msg, isError = false) {
 async function api(path, options = {}) {
   $("#loader").classList.remove("hidden");
   try {
+    // File uploads go as FormData: the browser then sets the multipart
+    // Content-Type itself, so we must NOT set the JSON header for them.
+    const isUpload = options.body instanceof FormData;
     const res = await fetch(path, {
       method: options.method || "GET",
-      headers: { "Content-Type": "application/json" },
-      body: options.body ? JSON.stringify(options.body) : undefined,
+      headers: isUpload ? {} : { "Content-Type": "application/json" },
+      body: isUpload ? options.body : options.body ? JSON.stringify(options.body) : undefined,
     });
+    if (res.status === 401) { location.href = "/login"; throw new Error("Please log in"); }
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || res.statusText);
     return data;
@@ -214,7 +218,7 @@ const views = {
 
   // ------------------------------------------------------------------ invoices
   async invoices() {
-    const [customers, invoices] = await Promise.all([api(cap("/customers")), api(cap("/invoices"))]);
+    const [customers, invoices, creditNotes] = await Promise.all([api(cap("/customers")), api(cap("/invoices")), api(cap("/credit-notes"))]);
     state.items = await api(cap("/items"));
     return `
       <h1>Invoices &amp; customers</h1>
@@ -234,7 +238,8 @@ const views = {
         <div class="card">
           <h2>Customers</h2>
           <form id="customerForm" class="row"><input name="name" placeholder="Name" required><input name="email" placeholder="Email"><button>Add</button></form>
-          <table>${customers.map((c) => `<tr><td>${esc(c.name)}<div class="small muted">${esc(c.email)}</div></td><td class="num">${money(c.balance)}</td></tr>`).join("")}</table>
+          <table>${customers.map((c) => `<tr><td>${esc(c.name)}<div class="small muted">${esc(c.email)}</div></td><td class="num">${money(c.balance)}</td>
+            <td><a class="small" href="/statement/${state.company}/${c.id}" target="_blank" title="Printable statement of account">Statement</a></td></tr>`).join("")}</table>
         </div>
       </div>
       <div class="card"><h2>All invoices</h2><table>
@@ -244,8 +249,14 @@ const views = {
           <td>${esc(i.customer_name)}</td><td>${esc(i.issue_date)}</td><td>${esc(i.due_date)}</td>
           <td class="num">${money(i.total)}</td><td class="num">${money(i.balance_due)}</td>
           <td>${statusPill(i)}</td>
-          <td>${i.balance_due > 0 ? `<button class="small" data-pay="invoice" data-id="${i.id}" data-due="${i.balance_due}" data-label="${esc(i.number)}">Receive payment</button>` : ""}</td></tr>`).join("")}
-      </table></div>`;
+          <td style="white-space:nowrap">${i.balance_due > 0 ? `<button class="small" data-pay="invoice" data-id="${i.id}" data-due="${i.balance_due}" data-label="${esc(i.number)}">Receive payment</button>
+            <button class="small ghost" data-pay="credit" data-id="${i.id}" data-due="${i.balance_due}" data-label="${esc(i.number)}" title="Refund, discount or returned goods">Credit</button>` : ""}</td></tr>`).join("")}
+      </table></div>
+      ${creditNotes.length ? `<div class="card"><h2>Credit notes</h2><table>
+        <tr><th>#</th><th>Date</th><th>Invoice</th><th>Customer</th><th>Reason</th><th class="num">Amount</th></tr>
+        ${creditNotes.map((n) => `<tr><td>${esc(n.number)}</td><td>${esc(n.date)}</td><td>${esc(n.invoice_number)}</td>
+          <td>${esc(n.customer_name)}</td><td>${esc(n.reason)}</td><td class="num">${money(n.amount)}</td></tr>`).join("")}
+      </table></div>` : ""}`;
   },
 
   // ------------------------------------------------------- products & services
@@ -286,8 +297,10 @@ const views = {
         </form>
         <div class="card">
           <h2>Vendors</h2>
-          <form id="vendorForm" class="row"><input name="name" placeholder="Name" required><input name="email" placeholder="Email"><button>Add</button></form>
-          <table>${vendors.map((v) => `<tr><td>${esc(v.name)}<div class="small muted">${esc(v.email)}</div></td><td class="num">${money(v.balance)}</td></tr>`).join("")}</table>
+          <form id="vendorForm" class="row"><input name="name" placeholder="Name" required><input name="email" placeholder="Email">
+            <label class="small" title="Independent contractor you may need to send a 1099-NEC"><input type="checkbox" name="is_1099"> 1099</label><button>Add</button></form>
+          <table>${vendors.map((v) => `<tr><td>${esc(v.name)}<div class="small muted">${esc(v.email)}</div></td><td class="num">${money(v.balance)}</td>
+            <td><label class="small muted" title="Track payments for the 1099 contractor report"><input type="checkbox" data-v1099="${v.id}" ${v.is_1099 ? "checked" : ""}> 1099</label></td></tr>`).join("")}</table>
         </div>
       </div>
       <div class="card"><h2>All bills</h2><table>
@@ -516,8 +529,8 @@ const views = {
     const start = state.rStart || `${new Date().getFullYear()}-01-01`;
     const end = state.rEnd || today();
     const q = `?start=${start}&end=${end}`;
-    const [pnl, bs, ar, ap, tb, cf, bud] = await Promise.all(
-      ["pnl", "balance", "receivable", "payable", "trial", "cashflow", "budget"].map((n) => api(cap(`/reports/${n}${q}`))));
+    const [pnl, bs, ar, ap, tb, cf, bud, tax, c1099] = await Promise.all(
+      ["pnl", "balance", "receivable", "payable", "trial", "cashflow", "budget", "salestax", "1099"].map((n) => api(cap(`/reports/${n}${q}`))));
     const cfRows = (list) => list.map((r) => `<tr><td>${esc(r.name)}</td><td class="num ${r.cash < 0 ? "neg" : "pos"}">${money(r.cash)}</td></tr>`).join("") ||
       `<tr><td class="muted" colspan="2">None</td></tr>`;
     const rows = (list) => list.map((r) => `<tr><td>${esc(r.name)}</td><td class="num">${money(r.balance)}</td></tr>`).join("");
@@ -564,6 +577,22 @@ const views = {
             <td class="num">${money(r.actual)}</td><td class="num ${r.on_track ? "pos" : "neg"}">${money(r.difference)}</td></tr>`).join("") ||
             `<tr><td colspan="4" class="muted">No budgets set. Add them on the Budgets page.</td></tr>`}
         </table></div>
+      </div>
+      <div class="two">
+        <div class="card"><h2>Sales tax <span class="small muted">${start} → ${end}</span></h2><table>
+          <tr><td>Collected on invoices</td><td class="num">${money(tax.collected)}</td></tr>
+          <tr><td>Paid to the tax agency</td><td class="num">${money(tax.paid)}</td></tr>
+          <tr class="total"><td>Net for this period</td><td class="num">${money(tax.net_for_period)}</td></tr>
+          <tr class="total"><td>Owed right now (all time)</td><td class="num ${tax.balance_owed > 0 ? "neg" : ""}">${money(tax.balance_owed)}</td></tr>
+        </table>
+        ${tax.balance_owed > 0 ? `<button class="small" data-pay="salestax" data-id="0" data-due="${tax.balance_owed}" data-label="sales tax">Record tax payment</button>` : ""}</div>
+        <div class="card"><h2>1099 contractors <span class="small muted">${c1099.year}</span></h2>
+          <p class="small muted">Vendors marked “1099” on the Bills page. Anyone paid ${money(c1099.threshold)} or more in the year usually needs a 1099-NEC. Check the current rules with your accountant.</p>
+          <table><tr><th>Vendor</th><th class="num">Paid</th><th></th></tr>
+          ${c1099.rows.map((r) => `<tr><td>${esc(r.name)}<div class="small muted">${esc(r.email)}</div></td><td class="num">${money(r.paid)}</td>
+            <td>${r.needs_1099 ? `<span class="pill warn">needs 1099</span>` : `<span class="small muted">under limit</span>`}</td></tr>`).join("") ||
+            `<tr><td colspan="3" class="muted">No 1099 vendors yet.</td></tr>`}
+          </table></div>
       </div>
       ${agingTable("Who owes you (receivables aging)", ar)}
       ${agingTable("Who you owe (payables aging)", ap)}
@@ -627,7 +656,8 @@ function agingTable(title, a) {
   </table></div>`;
 }
 function txnTable(txns, deletable) {
-  const locked = ["invoice", "payment", "bill", "bill-payment"];
+  // Entries created by invoices/bills/credit notes are changed from those pages instead
+  const locked = ["invoice", "payment", "bill", "bill-payment", "credit"];
   return `<table><tr><th>Date</th><th>Description</th><th>Accounts</th><th class="num">Debit</th><th class="num">Credit</th><th></th></tr>
     ${txns.map((t) => `<tr>
       <td>${esc(t.date)}</td>
@@ -635,7 +665,7 @@ function txnTable(txns, deletable) {
       <td>${t.lines.map((l) => esc(l.name)).join("<br>")}</td>
       <td class="num">${t.lines.map((l) => (l.amount > 0 ? money(l.amount) : "")).join("<br>")}</td>
       <td class="num">${t.lines.map((l) => (l.amount < 0 ? money(-l.amount) : "")).join("<br>")}</td>
-      <td style="white-space:nowrap">${deletable && !locked.includes(t.source) && !t.lines.some((l) => l.reconciliation_id)
+      <td style="white-space:nowrap">${deletable ? `<button class="ghost small" data-attach="${t.id}" title="Receipts &amp; files">📎${t.attachments ? " " + t.attachments : ""}</button> ` : ""}${deletable && !locked.includes(t.source) && !t.lines.some((l) => l.reconciliation_id)
         ? `<button class="ghost small" data-edit="${t.id}" title="Edit">✎</button> <button class="ghost small" data-del="${t.id}" title="Delete">✕</button>` : ""}</td>
     </tr>`).join("")}</table>`;
 }
@@ -704,7 +734,7 @@ async function handleSubmit(e) {
   switch (f.id) {
     case "quickForm": await post("/transactions", d); toast("Saved"); break;
     case "customerForm": await post("/customers", d); break;
-    case "vendorForm": await post("/vendors", d); break;
+    case "vendorForm": await post("/vendors", { ...d, is_1099: !!d.is_1099 }); break;
     case "itemForm": await post("/items", d); toast("Saved"); break;
     case "billForm": await post("/bills", d); toast("Bill saved"); break;
     case "accountForm": await post("/accounts", d); break;
@@ -747,9 +777,24 @@ async function handleSubmit(e) {
     case "lockForm": await post("/settings/lock", { lock_date: d.lock_date }); toast(d.lock_date ? "Books closed" : "Books reopened"); break;
     case "payForm": {
       const dlg = $("#payDialog");
-      await post(`/${dlg.dataset.kind}s/${dlg.dataset.id}/pay`, d);
+      const kind = dlg.dataset.kind;
+      // The same pop-up serves four jobs; each has its own API endpoint
+      const url = { salestax: "/salestax/pay", credit: `/invoices/${dlg.dataset.id}/credit` }[kind]
+        || `/${kind}s/${dlg.dataset.id}/pay`;
+      const r = await post(url, d);
       dlg.close();
-      toast("Payment recorded");
+      toast(kind === "credit" ? `Credit note ${r.number} issued` : "Payment recorded");
+      break;
+    }
+    case "filesForm": {
+      const file = $("#fileInput").files[0];
+      if (!file) return toast("Choose a file first", true);
+      const fd = new FormData();
+      fd.append("file", file);
+      const dlg = $("#filesDialog");
+      await api(cap(`/transactions/${dlg.dataset.id}/attachments`), { method: "POST", body: fd });
+      toast("File attached");
+      await openFilesDialog(Number(dlg.dataset.id));
       break;
     }
     case "importForm": {
@@ -793,6 +838,15 @@ async function handleClick(e) {
   if (t.id === "recCancel") { state.rec = null; return render(); }
   if (t.dataset.register) { state.registerAccount = t.dataset.register; return go("register"); }
   if (t.dataset.pay) return openPayDialog(t.dataset);
+  if (t.dataset.attach) return openFilesDialog(Number(t.dataset.attach));
+  if (t.dataset.v1099) {
+    await api(cap(`/vendors/${t.dataset.v1099}/1099`), { method: "POST", body: { is_1099: t.checked } });
+    return toast(t.checked ? "Marked as 1099 contractor" : "No longer tracked for 1099");
+  }
+  if (t.dataset.delFile && confirm("Delete this file?")) {
+    await api(cap(`/attachments/${t.dataset.delFile}`), { method: "DELETE" });
+    return openFilesDialog(Number($("#filesDialog").dataset.id));
+  }
   if (t.id === "newCompany") {
     const name = prompt("Company name?");
     if (name) { const r = await api("/api/companies", { method: "POST", body: { name } }); await loadCompanies(r.id); }
@@ -848,12 +902,34 @@ async function openEditDialog(id) {
   dlg.showModal();
 }
 
+// Receipts & files pop-up for one transaction: list, view, delete, upload
+async function openFilesDialog(id) {
+  const dlg = $("#filesDialog");
+  dlg.dataset.id = id;
+  const files = await api(cap(`/transactions/${id}/attachments`));
+  const t = state.lastTxns.find((x) => x.id === id);
+  $("#filesTitle").textContent = t ? `Files · ${t.description}` : "Files";
+  $("#fileInput").value = "";
+  $("#filesList").innerHTML = files.map((f) => `<tr>
+      <td><a href="${cap(`/attachments/${f.id}`)}" target="_blank">${esc(f.filename)}</a></td>
+      <td class="small muted">${f.size < 1024 ? "< 1" : (f.size / 1024).toFixed(0)} KB</td>
+      <td style="white-space:nowrap"><a href="${cap(`/attachments/${f.id}`)}?download=1" class="small">⬇</a>
+        <button type="button" class="ghost small" data-del-file="${f.id}" title="Delete">✕</button></td></tr>`).join("")
+    || `<tr><td class="muted">No files yet. Snap a photo of the receipt and attach it here.</td></tr>`;
+  if (!dlg.open) dlg.showModal();
+}
+
 // Fill in and open the payment pop-up for an invoice or a bill
 function openPayDialog({ pay, id, due, label }) {
   const dlg = $("#payDialog");
   dlg.dataset.kind = pay;
   dlg.dataset.id = id;
-  $("#payTitle").textContent = pay === "invoice" ? `Receive payment · ${label}` : `Pay ${label}`;
+  $("#payTitle").textContent = { invoice: `Receive payment · ${label}`, credit: `Credit note for ${label}` }[pay] || `Pay ${label}`;
+  // Credit notes don't move money, so they ask for a reason instead of a bank account
+  const isCredit = pay === "credit";
+  $("#payAccountRow").classList.toggle("hidden", isCredit);
+  $("#payReasonRow").classList.toggle("hidden", !isCredit);
+  $("#payReason").value = "";
   $("#payAmount").value = (due / 100).toFixed(2);   // default: the full balance
   $("#payDate").value = today();
   $("#payAccount").innerHTML = bankAccounts().map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join("");
@@ -883,6 +959,7 @@ async function refreshAccounts() {
 async function loadCompanies(selectId) {
   const data = await api("/api/companies");
   state.ai = data.ai;
+  $("#logout").classList.toggle("hidden", !data.auth);   // only shown when a password is set
   if (!data.companies.length) {
     // First run: create a starter company so the app isn't empty
     const r = await api("/api/companies", { method: "POST", body: { name: "My Business" } });

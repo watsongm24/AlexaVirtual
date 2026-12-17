@@ -7,16 +7,27 @@ It's a thin layer: every route reads JSON from the browser, calls a method on
 Run it:
     pip install -r requirements.txt
     python app.py            # then open http://127.0.0.1:5000
+
+Optional settings (environment variables):
+    BOOKNEST_DB        path of the database file (default: booknest.db here)
+    BOOKNEST_FILES     folder for receipt attachments (default: next to the database)
+    BOOKNEST_PASSWORD  if set, a password is required to open the app
+    BOOKNEST_SECRET    keeps you logged in across restarts (any long random text)
 """
 
 import csv
+import hmac
 import io
 import os
+import secrets
 import sqlite3
 import tempfile
+import time
+import zipfile
 from datetime import date
 
-from flask import Flask, Response, jsonify, render_template, request, send_file, send_from_directory
+from flask import (Flask, Response, jsonify, redirect, render_template, request, send_file,
+                   send_from_directory, session)
 
 import ai
 from ledger import Ledger, LedgerError, fmt, to_cents
@@ -26,7 +37,57 @@ app = Flask(__name__, static_folder=os.path.join(HERE, "static"),
             template_folder=os.path.join(HERE, "templates"))
 
 # Your books are a single SQLite file you own. Back it up like any other file.
-ledger = Ledger(os.environ.get("BOOKNEST_DB", os.path.join(HERE, "booknest.db")))
+DB_PATH = os.environ.get("BOOKNEST_DB", os.path.join(HERE, "booknest.db"))
+ledger = Ledger(DB_PATH)
+
+# Receipts are stored as files in this folder, under random names.
+FILES_DIR = os.environ.get("BOOKNEST_FILES",
+                           os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "booknest-attachments"))
+os.makedirs(FILES_DIR, exist_ok=True)
+# Only these file types can be uploaded. Allowing e.g. .html would let someone
+# upload a page that runs scripts inside BookNest.
+ALLOWED_FILES = {".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg",
+                 ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".heic": "image/heic"}
+MAX_FILE_BYTES = 10 * 1024 * 1024
+app.config["MAX_CONTENT_LENGTH"] = MAX_FILE_BYTES + 64 * 1024   # Flask rejects bigger requests
+
+
+# ---------------------------------------------------------- optional password
+PASSWORD = os.environ.get("BOOKNEST_PASSWORD")
+app.secret_key = os.environ.get("BOOKNEST_SECRET") or secrets.token_hex(32)
+# SameSite=Strict: the login cookie is never sent with requests that start on
+# another website, which blocks cross-site request forgery.
+app.config.update(SESSION_COOKIE_SAMESITE="Strict", SESSION_COOKIE_HTTPONLY=True)
+
+
+@app.before_request
+def require_login():
+    """When BOOKNEST_PASSWORD is set, every page except /login needs a login."""
+    if not PASSWORD or session.get("logged_in") or request.endpoint == "login":
+        return None
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Please log in"}), 401
+    return redirect("/login")
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    error = None
+    if request.method == "POST":
+        # compare_digest takes the same time whether the first letter or the
+        # last one is wrong, so the password can't be guessed by timing.
+        if PASSWORD and hmac.compare_digest(request.form.get("password", "").encode(), PASSWORD.encode()):
+            session["logged_in"] = True
+            return redirect("/")
+        time.sleep(1)               # slows down anyone guessing passwords
+        error = "Wrong password"
+    return render_template("login.html", error=error)
+
+
+@app.get("/logout")
+def logout():
+    session.clear()
+    return redirect("/login" if PASSWORD else "/")
 
 
 # ---------------------------------------------------------------- error handling
@@ -57,7 +118,7 @@ def index():
 # -------------------------------------------------------------------- companies
 @app.get("/api/companies")
 def companies():
-    return jsonify({"companies": ledger.list_companies(), "ai": ai.available()})
+    return jsonify({"companies": ledger.list_companies(), "ai": ai.available(), "auth": bool(PASSWORD)})
 
 
 @app.post("/api/companies")
@@ -133,7 +194,8 @@ def categorize(cid, tid):
 
 @app.delete("/api/<int:cid>/transactions/<int:tid>")
 def delete_transaction(cid, tid):
-    ledger.delete_transaction(cid, tid)
+    for stored in ledger.delete_transaction(cid, tid):
+        _remove_file(stored)
     return jsonify({"ok": True})
 
 
@@ -200,7 +262,13 @@ def vendors(cid):
 @app.post("/api/<int:cid>/vendors")
 def create_vendor(cid):
     b = body()
-    return jsonify({"id": ledger.create_vendor(cid, b["name"], b.get("email", ""))})
+    return jsonify({"id": ledger.create_vendor(cid, b["name"], b.get("email", ""), bool(b.get("is_1099")))})
+
+
+@app.post("/api/<int:cid>/vendors/<int:vid>/1099")
+def vendor_1099(cid, vid):
+    ledger.set_vendor_1099(cid, vid, bool(body().get("is_1099")))
+    return jsonify({"ok": True})
 
 
 @app.get("/api/<int:cid>/bills")
@@ -235,6 +303,82 @@ def create_item(cid):
     b = body()
     return jsonify({"id": ledger.create_item(cid, b["name"], to_cents(b["price"]),
                                              int(b["income_account_id"]), b.get("description", ""))})
+
+
+# ------------------------------------------------------------------ attachments
+def _remove_file(stored_name):
+    # basename() guarantees we only ever touch files inside FILES_DIR
+    path = os.path.join(FILES_DIR, os.path.basename(stored_name))
+    if os.path.exists(path):
+        os.remove(path)
+
+
+@app.get("/api/<int:cid>/transactions/<int:tid>/attachments")
+def attachments(cid, tid):
+    return jsonify(ledger.list_attachments(cid, tid))
+
+
+@app.post("/api/<int:cid>/transactions/<int:tid>/attachments")
+def upload_attachment(cid, tid):
+    f = request.files.get("file")
+    if not f or not f.filename:
+        raise LedgerError("Choose a file to upload")
+    ext = os.path.splitext(f.filename)[1].lower()
+    if ext not in ALLOWED_FILES:
+        raise LedgerError("Only PDF and image files (png, jpg, gif, webp, heic) can be attached")
+    data = f.read()
+    if len(data) > MAX_FILE_BYTES:
+        raise LedgerError("Files can be at most 10 MB")
+    # Never use the uploaded name on disk: a name like "../../app.py" could
+    # overwrite other files. A random name is always safe.
+    stored = secrets.token_hex(16) + ext
+    with open(os.path.join(FILES_DIR, stored), "wb") as out:
+        out.write(data)
+    display_name = os.path.basename(f.filename.replace("\\", "/"))[:200]
+    try:
+        aid = ledger.add_attachment(cid, tid, display_name, stored, ALLOWED_FILES[ext], len(data))
+    except Exception:
+        _remove_file(stored)        # don't leave an orphan file behind
+        raise
+    return jsonify({"id": aid})
+
+
+@app.get("/api/<int:cid>/attachments/<int:aid>")
+def download_attachment(cid, aid):
+    a = ledger.get_attachment(cid, aid)
+    resp = send_file(os.path.join(FILES_DIR, os.path.basename(a["stored_name"])),
+                     mimetype=a["content_type"], download_name=a["filename"],
+                     as_attachment=request.args.get("download") == "1")
+    resp.headers["X-Content-Type-Options"] = "nosniff"   # browser must trust our content type
+    return resp
+
+
+@app.delete("/api/<int:cid>/attachments/<int:aid>")
+def delete_attachment(cid, aid):
+    _remove_file(ledger.delete_attachment(cid, aid))
+    return jsonify({"ok": True})
+
+
+# ----------------------------------------------------- credit notes & sales tax
+@app.post("/api/<int:cid>/invoices/<int:iid>/credit")
+def credit_invoice(cid, iid):
+    b = body()
+    number = ledger.create_credit_note(cid, iid, b.get("date") or date.today().isoformat(),
+                                       to_cents(b["amount"]), b.get("reason", ""))
+    return jsonify({"number": number})
+
+
+@app.get("/api/<int:cid>/credit-notes")
+def credit_notes(cid):
+    return jsonify(ledger.list_credit_notes(cid))
+
+
+@app.post("/api/<int:cid>/salestax/pay")
+def pay_sales_tax(cid):
+    b = body()
+    ledger.pay_sales_tax(cid, b.get("date") or date.today().isoformat(), to_cents(b["amount"]),
+                         int(b["account_id"]))
+    return jsonify({"ok": True})
 
 
 # -------------------------------------------------------------------- estimates
@@ -358,6 +502,10 @@ def report(cid, name):
         return jsonify(ledger.trial_balance(cid, end))
     if name in ("receivable", "payable"):
         return jsonify(ledger.aging(cid, name, end))
+    if name == "salestax":
+        return jsonify(ledger.sales_tax_summary(cid, start, end))
+    if name == "1099":
+        return jsonify(ledger.contractor_1099_report(cid, int(end[:4])))
     if name == "cashflow":
         return jsonify(ledger.cash_flow(cid, start, end))
     if name == "budget":
@@ -378,17 +526,31 @@ def print_invoice(cid, iid):
     return render_template("invoice.html", inv=ledger.get_invoice(cid, iid), fmt=fmt)
 
 
+@app.get("/statement/<int:cid>/<int:cust_id>")
+def print_statement(cid, cust_id):
+    """Printable customer statement: what they were billed, paid and still owe."""
+    start, end = _range()
+    return render_template("statement.html", st=ledger.customer_statement(cid, cust_id, start, end), fmt=fmt)
+
+
 @app.get("/api/backup")
 def backup():
-    """Download a consistent copy of the whole database.
-    sqlite's backup() copies safely even while the app is running."""
-    fd, path = tempfile.mkstemp(suffix=".db")
+    """Download a .zip with the whole database AND every attached receipt.
+    sqlite's backup() copies the database safely even while the app is running."""
+    fd, db_copy = tempfile.mkstemp(suffix=".db")
     os.close(fd)
-    dest = sqlite3.connect(path)
+    dest = sqlite3.connect(db_copy)
     ledger.db.backup(dest)
     dest.close()
-    name = f"booknest-backup-{date.today().isoformat()}.db"
-    return send_file(path, as_attachment=True, download_name=name)
+    fd, zip_path = tempfile.mkstemp(suffix=".zip")
+    os.close(fd)
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.write(db_copy, "booknest.db")
+        for name in os.listdir(FILES_DIR):
+            z.write(os.path.join(FILES_DIR, name), f"booknest-attachments/{name}")
+    os.remove(db_copy)
+    return send_file(zip_path, as_attachment=True,
+                     download_name=f"booknest-backup-{date.today().isoformat()}.zip")
 
 
 @app.get("/api/<int:cid>/export/transactions.csv")

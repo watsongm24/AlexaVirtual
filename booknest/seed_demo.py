@@ -51,6 +51,15 @@ lg.create_invoice(cid, acme, d(5), (date.today() + timedelta(days=25)).isoformat
 printer = lg.create_vendor(cid, "Print Shop Co")
 lg.create_bill(cid, printer, "PS-2231", d(10), (date.today() + timedelta(days=20)).isoformat(), 42_500, A("5000"))
 
+# A freelance contractor (1099) who was paid this year, for the 1099 report.
+# Their bill goes to 6800 (Contractors) and is paid in full from checking.
+freelancer = lg.create_vendor(cid, "Jordan Lee (freelance illustrator)", "jordan@example.com", is_1099=True)
+fb = lg.create_bill(cid, freelancer, "JL-07", d(40), d(25), 85_000, A("6800"))
+lg.pay_bill(cid, fb, d(26), A("1000"))
+
+# A $100 credit note on Riverside's partly paid invoice (a goodwill discount)
+lg.create_credit_note(cid, i2, d(10), 10_000, "Goodwill discount for late delivery")
+
 # A bank import with a couple of unknown transactions for the review queue
 lg.import_bank_csv(cid, f"""Date,Description,Amount
 {d(3)},COMCAST BUSINESS,-129.99

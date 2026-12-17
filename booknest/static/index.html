@@ -30,6 +30,7 @@
       <a data-view="settings">Settings &amp; audit log</a>
     </nav>
     <a href="/api/backup" class="small muted" style="text-align:center">⬇ Download backup</a>
+    <a href="/logout" id="logout" class="small muted hidden" style="text-align:center">Log out</a>
     <button class="ghost small" id="themeToggle">🌙 Dark mode</button>
   </aside>
 
@@ -46,7 +47,8 @@
       <h2 id="payTitle">Record payment</h2>
       <label class="small">Amount <input name="amount" id="payAmount" required></label>
       <label class="small">Date <input type="date" name="date" id="payDate" required></label>
-      <label class="small">Account <select name="account_id" id="payAccount"></select></label>
+      <label class="small" id="payAccountRow">Account <select name="account_id" id="payAccount"></select></label>
+      <label class="small hidden" id="payReasonRow">Reason <input name="reason" id="payReason" placeholder="e.g. Returned 2 items, loyalty discount"></label>
       <div class="row" style="margin-top:12px">
         <button type="button" class="ghost" onclick="this.closest('dialog').close()">Cancel</button>
         <button>Save payment</button>
@@ -68,6 +70,19 @@
       <div class="row" style="margin-top:12px">
         <button type="button" class="ghost" onclick="this.closest('dialog').close()">Cancel</button>
         <button>Save changes</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Pop-up for receipts & files attached to a transaction -->
+  <dialog id="filesDialog" style="width:520px">
+    <h2 id="filesTitle">Files</h2>
+    <table id="filesList"></table>
+    <form id="filesForm">
+      <input type="file" id="fileInput" accept=".pdf,.png,.jpg,.jpeg,.gif,.webp,.heic,image/*" style="width:100%;margin:10px 0">
+      <div class="row">
+        <button type="button" class="ghost" onclick="this.closest('dialog').close(); go(state.view)">Close</button>
+        <button>Upload</button>
       </div>
     </form>
   </dialog>
